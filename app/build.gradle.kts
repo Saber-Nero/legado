@@ -192,6 +192,8 @@ android {
         resources.excludes.add("google/protobuf/**")
         resources.excludes.add("kotlin/**")
         resources.excludes.add("META-INF/versions/**")
+        // commons-codec 的 Beider-Morse 规则资源: 代码已被 R8 剥离, 运行时无调用方
+        resources.excludes.add("org/apache/commons/codec/**")
         // quick-transfer-core 的 tc 词典(1.2MB)运行时不读: 走 RemoteAssetsUtils 缓存/远程下载
         resources.excludes.add("tc/*")
         // 依赖 jar 自带的运行时无用载荷: kotlinx-coroutines 调试探测文件 / Kotlin 工具元数据 /
