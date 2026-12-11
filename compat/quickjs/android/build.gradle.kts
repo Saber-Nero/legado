@@ -17,9 +17,6 @@ android {
         applicationId = "io.legado.compat.quickjs.bundle"
         minSdk = 24
         targetSdk = 35
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_static")
