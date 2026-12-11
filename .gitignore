@@ -38,6 +38,18 @@ build-logic/libs/
 # OHOS/DevEco 构建缓存与本地依赖
 .hvigor/
 oh_modules/
+# 鸿蒙签名配置仅保存在本机；新电脑从 build-profile.example.json5 复制生成。
+/ohosApp/build-profile.json5
+/ohosApp/signing/
+/ohosApp/.signing/
+/ohosApp/**/*.p12
+/ohosApp/**/*.pfx
+/ohosApp/**/*.p7b
+/ohosApp/**/*.csr
+/ohosApp/**/*.cer
+/ohosApp/**/*.jks
+/ohosApp/**/*.keystore
+/ohosApp/**/*.key
 /.workbuddy-ai/
 /.pi
 

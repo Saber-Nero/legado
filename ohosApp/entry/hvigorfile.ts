@@ -8,7 +8,8 @@ const util: typeof import('util') = require('util');
 const path: typeof import('path') = require('path');
 const execFileAsync = util.promisify(childProcess.execFile);
 const projectRoot = path.resolve(__dirname, '..', '..');
-const gradleWrapper = path.resolve(projectRoot, 'gradlew.bat');
+const isWindows = process.platform === 'win32';
+const gradleWrapper = path.resolve(projectRoot, isWindows ? 'gradlew.bat' : 'gradlew');
 
 function legadoNativeLibrariesPlugin(): HvigorPlugin {
   return {
@@ -19,20 +20,29 @@ function legadoNativeLibrariesPlugin(): HvigorPlugin {
         run: async () => {
           // 不再用“产物已存在”跳过: Gradle 的 stageOhosNativeLibraries 是增量 Copy,
           // 源 .so/API 头更新时会自动覆盖; 旧逻辑会让 HAP 一直打包上一次的 .so。
-          // Windows 上 node 的 execFile 不能直接执行 .bat/.cmd (EINVAL/ENOENT),
-          // 统一经 powershell.exe 的调用运算符 & 执行 gradlew.bat (cmd/powershell 均可, 选 ps1 以兼容含空格路径)。
+          // Windows 的 .bat 经 PowerShell 启动；macOS/Linux 直接执行 Gradle Wrapper。
           // 子构建必须 --no-daemon：常驻 daemon 会继承输出管道，使 execFileAsync 无法结束。
-          const gradleArgs =
-            'stageOhosNativeLibraries -PenableOhosTarget=true -PrendererBackend=fusion-renderer --no-daemon --console=plain';
+          const gradleArgs = [
+            'stageOhosNativeLibraries',
+            '-PenableOhosTarget=true',
+            '-PenableIosTarget=false',
+            '-PrendererBackend=fusion-renderer',
+            '--no-daemon',
+            '--console=plain'
+          ];
+          const command = isWindows ? 'powershell.exe' : gradleWrapper;
+          const args = isWindows
+            ? [
+                '-NoProfile',
+                '-ExecutionPolicy',
+                'Bypass',
+                '-Command',
+                `& '${gradleWrapper.replace(/'/g, "''")}' ${gradleArgs.join(' ')}`
+              ]
+            : gradleArgs;
           const { stdout, stderr } = await execFileAsync(
-            'powershell.exe',
-            [
-              '-NoProfile',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-Command',
-              `& '${gradleWrapper}' ${gradleArgs}`
-            ],
+            command,
+            args,
             {
               cwd: projectRoot,
               env: process.env,

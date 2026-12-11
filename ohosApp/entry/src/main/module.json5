@@ -65,15 +65,9 @@
       // 仅具备 FolderAuthorization syscap 的设备实际执行 (ArkTS 侧 canIUse 检测)
       {
         "name": "ohos.permission.FILE_ACCESS_PERSIST"
-      },
-      // 来电状态监听 (system_grant, normal 级; 本机 SDK PermissionDefinitions.json 中
-      // availableLevel=normal, provisionEnable=true): 朗读中来电自动暂停、
-      // 结束后继续 (对照 Android 的 READ_PHONE_STATE + LISTEN_CALL_STATE)。
-      // @ohos.telephony.observer.d.ts 的 on('callStateChange') 本身未标 @permission,
-      // 但取号码/需受限号码时报错需要它, 故按常规惯例申报 (安装即授予, 不弹窗)。
-      {
-        "name": "ohos.permission.GET_TELEPHONY_STATE"
       }
+      // 来电暂停只读取 callStateChange.state，SDK 明确允许第三方应用订阅且无需权限。
+      // 不申请 GET_TELEPHONY_STATE：本应用不读取受限号码，额外申报会导致真机安装授权失败。
     ],
     "abilities": [
       {
