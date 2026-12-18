@@ -2,6 +2,7 @@ package io.legado.app.ui.bookshelf
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -20,6 +21,8 @@ import io.legado.app.constant.AppPattern
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.model.CoverGlyph
 import io.legado.app.model.computeCoverTextLayout
+
+internal val LocalCompactCoverText = compositionLocalOf { false }
 
 /**
  * 默认封面上的竖排书名/作者 (1:1 复刻原 Android View 版封面组件的 drawNameAuthor)。
@@ -45,6 +48,9 @@ internal fun CoverNameAuthorOverlay(
     val cleanAuthor = remember(author) { author?.replace(AppPattern.bdRegex, "")?.trim() }
     if (!drawName && !drawAuthor) return
     if (cleanName.isNullOrBlank() && cleanAuthor.isNullOrBlank()) return
+    val compact = LocalCompactCoverText.current
+    val fontSizeScale = if (compact) 0.8f else 1f
+    val textColor = if (compact) Color(0xFF3D352F) else accent
     val measurer = rememberTextMeasurer()
     Box(
         modifier.drawWithCache {
@@ -60,6 +66,7 @@ internal fun CoverNameAuthorOverlay(
                     drawAuthor = drawAuthor,
                     density = density,
                     fontScale = fontScale,
+                    fontSizeScale = fontSizeScale,
                 )
             ) {
                 val glyphs = computeCoverTextLayout(
@@ -79,11 +86,13 @@ internal fun CoverNameAuthorOverlay(
                         measurer.measure("测", glyphStyle(px.toSp(), FontWeight.Normal))
                             .size.height.toFloat()
                     },
+                    fontSizeScale = fontSizeScale,
                 )
                 glyphs.map { g ->
                     // 作者列非粗体 (原版 authorPaint.typeface = Typeface.DEFAULT)
                     val weight = if (g.isAuthor) FontWeight.Normal else FontWeight.Bold
-                    PreparedGlyph(g, measurer.measure(g.text, glyphStyle(g.textSize.toSp(), weight)))
+                    val style = glyphStyle(g.textSize.toSp(), weight)
+                    PreparedGlyph(g, measurer.measure(g.text, if (compact) style.copy(color = textColor) else style))
                 }
             }
             onDrawWithContent {
@@ -98,11 +107,13 @@ internal fun CoverNameAuthorOverlay(
                     // 先白描边再 accent 填充, 同原版 drawTextWithStroke (同一 layout 两趟)。
                     // 两趟都必须显式给 drawStyle: Android 的 AndroidTextPaint.setDrawStyle(null)
                     // 直接 return 不重置, 省略第二趟会残留上一趟的 STROKE, accent 变描边把白边盖掉
-                    drawText(
-                        p.layout, color = Color.White, topLeft = topLeft,
-                        drawStyle = Stroke(width = p.glyph.strokeWidth),
-                    )
-                    drawText(p.layout, color = accent, topLeft = topLeft, drawStyle = Fill)
+                    if (!compact) {
+                        drawText(
+                            p.layout, color = Color.White, topLeft = topLeft,
+                            drawStyle = Stroke(width = p.glyph.strokeWidth),
+                        )
+                    }
+                    drawText(p.layout, color = textColor, topLeft = topLeft, drawStyle = Fill)
                 }
             }
         }
@@ -129,6 +140,7 @@ private data class CoverGlyphKey(
     val drawAuthor: Boolean,
     val density: Float,
     val fontScale: Float,
+    val fontSizeScale: Float,
 )
 
 /**

@@ -178,7 +178,10 @@ fun MyConfigScreen(
     val summaryDialogPreview = stringResource(Res.string.dialog_preview_summary)
 
     AppTheme {
-        PreferenceScreen {
+        val inset = io.legado.app.ui.main.LocalFloatingBarInset.current
+        val padding = if (inset.value > 0) androidx.compose.foundation.layout.PaddingValues(bottom = inset)
+            else io.legado.app.ui.compose.platform.rememberNavigationBarPaddingValues()
+        PreferenceScreen(contentPadding = padding) {
             listPreference(
                 prefKey = PreferKey.themeMode,
                 title = titleThemeMode,

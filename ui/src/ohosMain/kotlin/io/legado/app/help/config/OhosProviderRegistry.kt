@@ -49,6 +49,8 @@ import io.legado.app.help.tts.TtsEngineProvider
 import io.legado.app.help.tts.registerOhosSystemTtsEngine
 import io.legado.app.ui.association.registerUiRuleSubAutoUpdateHook
 import io.legado.app.ui.compose.platform.registerComposeStringProviders
+import io.legado.app.ui.compose.platform.updateStringEnvironment
+import org.jetbrains.compose.resources.getSystemResourceEnvironment
 import io.legado.app.help.ui.registerOhosOpenUrlProvider
 import io.legado.app.help.ui.registerNativeUserAgentProvider
 import io.legado.app.model.fileBook.BitmapProviders
@@ -168,6 +170,8 @@ fun registerOhosProviders() {
     // 由 :ui 侧提供, 故注册点写在本函数内而不在 :ui 的 Compose 组合期 —— 外部启动请求
     // (EntryAbility 的 want.uri) 在本函数返回后即可能取串, 等首帧组合才注册会落到 key 名兜底。
     // 排在 1.06 Preference 之前与平台无关, 只须在任何取值调用之前)
+    // EntryAbility 在 ArkUI 线程注册，早于首次组合及后台服务启动。
+    updateStringEnvironment(getSystemResourceEnvironment())
     registerComposeStringProviders()
     // 规则订阅每日自动更新的导入实现 (复用 :ui 的导入链, 见 RuleSubAutoUpdateHook)
     registerUiRuleSubAutoUpdateHook()
@@ -371,7 +375,8 @@ fun registerOhosProviders() {
 
     // 8.8 阅读排版真实字形度量器 (Skia Font 度量, 取代 SimpleTextMeasurer 等宽近似;
     // 须在任何章节排版之前, 依赖 skiko 随 compose ui 已就绪)
-    registerSkiaTextMeasurer()
+    // 鸿蒙绘制的开始括号字形需要保留完整列宽，避免与下一个正文字符重叠。
+    registerSkiaTextMeasurer(trimOpeningPunctuation = false)
 
     // 8.9 阅读页内嵌图片解析器 (EPUB 插图/PDF 单图页: 排版取尺寸 + 绘制取位图,
     // 对照 Android MainActivity / desktop Main.kt; 未注册时 ImageResolverProviders.createOrNull

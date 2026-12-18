@@ -60,7 +60,7 @@ import legado.ui.generated.resources.rss_source
 import legado.ui.generated.resources.sure_del
 import legado.ui.generated.resources.tts
 import legado.ui.generated.resources.txt_toc_rule
-import org.jetbrains.compose.resources.getString
+import io.legado.app.ui.compose.platform.getAppResourceString
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -109,14 +109,14 @@ fun RuleSubRoute(
                 if (!ruleSub.url.isAbsUrl()) {
                     // 对照 app 端: URL 非法时 toastOnUi(R.string.non_null_name_url)
                     scope.launch {
-                        Toasters.get().toast(getString(Res.string.non_null_name_url))
+                        Toasters.get().toast(getAppResourceString(Res.string.non_null_name_url))
                     }
                     return
                 }
                 val type = ruleSub.type.toDeepLinkImportTypeOrNull()
                 if (type == null) {
                     // 对照 app 端: 未知类型 toastOnUi(R.string.error)
-                    scope.launch { Toasters.get().toast(getString(Res.string.error)) }
+                    scope.launch { Toasters.get().toast(getAppResourceString(Res.string.error)) }
                     return
                 }
                 importScope.value?.cancel()

@@ -52,7 +52,7 @@ let webController: webview.WebviewController | undefined;
 /** ArkTS → KMP 事件回送函数 (EntryAbility 注入, 内部调 legado.markdownEvent)。 */
 let eventCallback: ((json: string) => void) | null = null;
 
-/** 完整 viewer HTML (K/N composeResources 直读内联, initMarkdownBridge 时预构建, 进程内缓存)。 */
+/** 首次显示 Markdown 时从 Compose 资源构建，进程内缓存。 */
 let viewerHtml: string = '';
 
 /** viewer 页面是否已 loadData 到 Web 组件 (false = 当前还是 about:blank)。 */
@@ -91,14 +91,6 @@ const jsProxy = new MarkdownJsProxy();
 export function initMarkdownBridge(controller: webview.WebviewController, onEvent: (json: string) => void): void {
   webController = controller;
   eventCallback = onEvent;
-  // 预构建 viewer HTML (composeResources 直读内联, 纯内存读取, 主线程同步安全; 进程内缓存)
-  try {
-    viewerHtml = legado.buildMarkdownViewerHtml();
-    console.info('[MarkdownBridge] viewer html built, length=' + viewerHtml.length);
-  } catch (e) {
-    console.error('[MarkdownBridge] buildMarkdownViewerHtml failed: ' + JSON.stringify(e));
-    viewerHtml = '';
-  }
   console.info('[MarkdownBridge] controller injected');
 }
 
@@ -129,14 +121,14 @@ export function handlePageBegin(): void {
 export function handlePageEnd(): void {
   // 1. 首次: 从 about:blank 切到 viewer 页面 (loadData 触发新一轮 onPageBegin/onPageEnd)
   if (!htmlLoaded) {
-    htmlLoaded = true;
-    if (viewerHtml.length > 0) {
-      try {
-        webController?.loadData(viewerHtml, 'text/html', 'utf-8', 'about:blank');
-        console.info('[MarkdownBridge] viewer html loaded via loadData');
-      } catch (e) {
-        console.error('[MarkdownBridge] loadData failed: ' + JSON.stringify(e));
-      }
+    // initMarkdownBridge 早于 Compose 上下文初始化，此时才可通过 OhosAssetReader 读资源。
+    try {
+      if (!viewerHtml) viewerHtml = legado.buildMarkdownViewerHtml();
+      if (!viewerHtml || !webController) return;
+      webController.loadData(viewerHtml, 'text/html', 'utf-8', 'about:blank');
+      htmlLoaded = true;
+    } catch (e) {
+      console.error('[MarkdownBridge] load viewer failed: ' + JSON.stringify(e));
     }
     return;
   }

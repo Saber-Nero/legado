@@ -29,6 +29,7 @@ fun computeCoverTextLayout(
     drawAuthor: Boolean,
     textHeightOf: (textSize: Float) -> Float,
     authorTextHeightOf: (textSize: Float) -> Float = textHeightOf,
+    fontSizeScale: Float = 1f,
 ): List<CoverGlyph> {
     if (width <= 0f || height <= 0f) return emptyList()
     val nameArr = if (drawName) name?.toCharStrings() else null
@@ -40,7 +41,7 @@ fun computeCoverTextLayout(
     val bottomMargin = height * 0.95f
 
     nameArr?.let { nameList ->
-        var textSize = width / 6
+        var textSize = width / 6 * fontSizeScale
         var lineHeight = textHeightOf(textSize)
         var colX = width * 0.1f + textSize / 2
         var curY = topMargin + lineHeight
@@ -58,7 +59,7 @@ fun computeCoverTextLayout(
                 colNum++
                 colX += textSize
                 // 换列后字号收窄到 width/10 (原版同款)
-                textSize = width / 10
+                textSize = width / 10 * fontSizeScale
                 lineHeight = textHeightOf(textSize)
                 val remaining = nameList.size - i - 1
                 val neededHeight = remaining * lineHeight
@@ -74,7 +75,7 @@ fun computeCoverTextLayout(
     }
 
     authorArr?.let { authorList ->
-        val textSize = width / 10
+        val textSize = width / 10 * fontSizeScale
         val lineHeight = authorTextHeightOf(textSize)
         val colX = width * 0.85f
         val neededHeight = authorList.size * lineHeight

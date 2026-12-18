@@ -27,7 +27,7 @@ import io.legado.app.utils.systemCurrentTimeMillis
 import kotlinx.coroutines.launch
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.no_book
-import org.jetbrains.compose.resources.getString
+import io.legado.app.ui.compose.platform.getAppResourceString
 
 /**
  * AppRoute.Bookmark 路由下沉入口。
@@ -93,7 +93,7 @@ fun BookmarkRoute(
                     )
                     if (book == null) {
                         // 对照原 AllBookmarkActivity: book 为空时 toastOnUi(R.string.no_book)
-                        Toasters.get().toast(getString(Res.string.no_book))
+                        Toasters.get().toast(getAppResourceString(Res.string.no_book))
                         return@launch
                     }
                     // 跳转对应阅读页并定位到书签章节 (音频/视频/漫画/订阅各有自己的阅读页):

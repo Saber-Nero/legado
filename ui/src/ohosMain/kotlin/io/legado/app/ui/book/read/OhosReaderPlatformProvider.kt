@@ -1,5 +1,6 @@
 package io.legado.app.ui.book.read
 
+import io.legado.app.constant.DebugTrace
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -47,6 +48,7 @@ import io.legado.app.ui.root.imageExtension
 import io.legado.app.ui.root.toRouteRef
 import io.legado.app.ui.widget.dialog.encodePhotoOverlayPayload
 import io.legado.app.utils.KS_JSON
+import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,7 +66,7 @@ import kotlinx.serialization.Serializable
  */
 object OhosReaderPlatformProvider : ReaderPlatformProvider {
 
-    /** 图片长按动作协程 scope: 下载与相册写入都阻塞等 ArkTS 桥回调, 必须离开主线程。 */
+    /** 后台桥接协程: 电量查询、下载与相册写入都阻塞等 ArkTS 桥回调, 必须离开主线程。 */
     private val scope = CoroutineScope(SupervisorJob() + IoDispatcher)
 
     /** 页内文字选择请求 (null = 不显示自绘浮动菜单), 由 [TextSelectionHost] 渲染。 */
@@ -240,14 +242,32 @@ object OhosReaderPlatformProvider : ReaderPlatformProvider {
     // pause/resume 让新语速立刻作用到当前段; 本方法不写配置, 只按现配置重放)
     override fun upTtsSpeechRate(screenModel: ReaderScreenModel) = OhosReadAloudHost.upSpeechRate()
 
-    // 经 napi Battery 桥查询 @ohos.batteryInfo.batterySOC; 桥未就绪/超时回落 100 (用户拍板 2026-08: 电量恒显示)
+    // 绑定阅读页和整分刷新发生在 ArkUI 主线程，电量桥也要在该线程回调。
+    // 立即返回上次读数，首次沿用 100 兜底。并发刷新只发一次请求。
+    private val lastBatteryLevel = atomic(100)
+    private val queryingBattery = atomic(false)
+
     override fun getBatteryLevel(): Int {
-        if (!OhosNativeBridge.isBatteryBridgeReady()) return 100
-        val result = OhosNativeBridge.invokeBatterySync("getLevel") ?: return 100
-        val resp = runCatching {
-            KS_JSON.decodeFromString(BatteryResponse.serializer(), result)
-        }.getOrNull()
-        return resp?.level ?: 100
+        if (OhosNativeBridge.isBatteryBridgeReady() && queryingBattery.compareAndSet(false, true)) {
+            scope.launch {
+                try {
+                    val start = DebugTrace.start()
+                    val result = OhosNativeBridge.invokeBatterySync("getLevel")
+                    DebugTrace.elapsed(start) { "battery_bridge ok=${result != null}" }
+                    if (result == null) return@launch
+                    val level = runCatching {
+                        KS_JSON.decodeFromString(BatteryResponse.serializer(), result).level
+                    }.getOrNull() ?: return@launch
+                    if (level in 0..100) {
+                        lastBatteryLevel.value = level
+                        ReadBookEvents.postBatteryChanged(level)
+                    }
+                } finally {
+                    queryingBattery.value = false
+                }
+            }
+        }
+        return lastBatteryLevel.value
     }
 
     /** 朗读控制桥: 长按面板动作落到 [OhosReadAloudHost] + 偏好项 (对照 iOS [IosReadAloudControls])。 */

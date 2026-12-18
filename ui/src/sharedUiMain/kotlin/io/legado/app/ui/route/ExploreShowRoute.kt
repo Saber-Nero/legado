@@ -26,6 +26,7 @@ import io.legado.app.ui.book.explore.ExploreShowUiEvent
 import io.legado.app.ui.book.explore.PluginFilterSource
 import io.legado.app.ui.book.search.SearchScope
 import io.legado.app.ui.bookshelf.LocalBookCoverSlot
+import io.legado.app.ui.bookshelf.LocalCompactCoverText
 import io.legado.app.ui.bookshelf.LocalCoverRatioLayout
 import io.legado.app.ui.bookshelf.ShelfVideoItem
 import io.legado.app.ui.bookshelf.toCoverBook
@@ -371,6 +372,7 @@ fun ExploreShowRoute(
     // 封面比例布局状态: 与本页结果集同寿命 (由 ScreenModel 持有), 页面组合重建经此处取回
     CompositionLocalProvider(
         LocalCoverRatioLayout provides screenModel.coverRatioLayout,
+        LocalCompactCoverText provides true,
     ) {
         ExploreShowScreen(
             state = state,

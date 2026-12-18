@@ -4,6 +4,7 @@ package io.legado.app.ui.about
 //   "log" to "日志",
 //   "clear" to "清空"
 
+import io.legado.app.constant.DebugTrace
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,6 +16,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,15 +57,42 @@ fun AppLogDialogContent(
     onDismiss: () -> Unit,
 ) {
     val logs by AppLog.logsFlow.collectAsState()
+    val store = DebugTrace.store
+    val scope = rememberCoroutineScope()
+    var diagnostics by remember { mutableStateOf(false) }
+    var lines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    suspend fun refresh(clear: Boolean) {
+        if (store == null || busy) return
+        busy = true
+        try {
+            lines = store.recent(clear)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            lines = listOf(if (clear) "清除失败，请重试" else "读取失败，请重试")
+        } finally {
+            busy = false
+        }
+    }
+    LaunchedEffect(diagnostics) { if (diagnostics) refresh(false) }
 
     // 选中的堆栈日志 (非 null 时弹出堆栈对话框)
     var stackTraceItem by remember { mutableStateOf<Triple<Long, String, Throwable?>?>(null) }
 
     AppDialogScaffold(
         onDismissRequest = onDismiss,
-        title = stringResource(Res.string.log),
+        title = if (diagnostics) "调试日志" else stringResource(Res.string.log),
         titleActions = {
-            AppTextButton(text = stringResource(Res.string.clear), onClick = AppLog::clear)
+            if (store != null) {
+                AppTextButton(text = if (diagnostics) "普通" else "调试", onClick = {
+                    if (!busy) diagnostics = !diagnostics
+                })
+                if (diagnostics) AppTextButton(text = "刷新", onClick = { scope.launch { refresh(false) } })
+            }
+            AppTextButton(text = stringResource(Res.string.clear), onClick = {
+                if (diagnostics) scope.launch { refresh(true) } else AppLog.clear()
+            })
         },
         contentPadding = PaddingValues(0.dp),
         properties = AppDialogSizes.properties(),
@@ -72,8 +103,24 @@ fun AppLogDialogContent(
                 .fillMaxWidth(),
         ) {
             LazyColumn(Modifier.fillMaxSize()) {
-                itemsIndexed(logs) { _, item ->
-                    LogItem(item) { stackTraceItem = item }
+                if (diagnostics) {
+                    item {
+                        Text(
+                            when {
+                                busy -> "处理中…"
+                                lines.isEmpty() -> "暂无调试日志"
+                                else -> "最近 ${lines.size} 条 · 最新在前 · 清空不影响崩溃日志"
+                            },
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                    itemsIndexed(lines) { _, line ->
+                        Text(line.substringAfter(' '), modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+                    }
+                } else {
+                    itemsIndexed(logs) { _, item ->
+                        LogItem(item) { stackTraceItem = item }
+                    }
                 }
             }
         }

@@ -1,5 +1,6 @@
 package io.legado.app.help.http
 
+import io.legado.app.constant.DebugTrace
 import io.legado.app.constant.AppConst
 import io.legado.app.help.UserAgentProviders
 import io.legado.app.help.http.NativeUrlEntryEncoding.NativeFormEntry
@@ -739,6 +740,23 @@ internal class NativeKmpCall(
      * 重发补回 CookieJar 标记后走同一 prepareForSend 合入新凭证 (标记不出网)。
      */
     private suspend fun executeKtor(): KmpResponse {
+        if (DebugTrace.store == null) return executeRequest()
+        val start = DebugTrace.start()
+        val method = when (request.method) {
+            "GET", "POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS" -> request.method
+            else -> "OTHER"
+        }
+        try {
+            val response = executeRequest()
+            DebugTrace.elapsed(start, "NET") { "$method status=${response.code}" }
+            return response
+        } catch (e: Throwable) {
+            DebugTrace.elapsed(start, "NET") { "$method error=${e::class.simpleName}" }
+            throw e
+        }
+    }
+
+    private suspend fun executeRequest(): KmpResponse {
         // 有效绝对截止 = min(每 call 截止, call 开始+client call timeout, call 开始+15 秒上限);
         // 剩余 <=0 时 withTimeout 立即标准超时, 不给过期预算补正数
         val callStart = TimeSource.Monotonic.markNow()

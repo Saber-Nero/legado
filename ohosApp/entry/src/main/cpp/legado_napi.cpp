@@ -264,6 +264,9 @@ static legado_register_dispatch_fn g_register_window_fn = nullptr;
 // dlsym 加载的函数指针 - Markdown 查看器 tsfn 注入 + ArkTS → Kotlin 事件回调
 // (KMP MarkdownContent → composeResources 直读内联的 Web 渲染, 同 Toast/Media 模式; 链接点击经 markdownEvent 回送)
 static legado_register_dispatch_fn g_register_markdown_fn = nullptr;
+static legado_register_dispatch_fn g_register_main_ui_fn = nullptr;
+static legado_cstr_void_fn g_main_ui_event = nullptr;
+static napi_threadsafe_function g_main_ui_tsfn = nullptr;
 static legado_cstr_void_fn g_markdown_event = nullptr;
 
 // dlsym 加载的函数指针 - 统一平台事件 ArkTS → Kotlin 回调 (应用生命周期等, 同 mediaEvent 模式)
@@ -543,6 +546,8 @@ static bool load_legado_shared() {
     g_web_controller_callback = (legado_int64_cstr_void_fn) dlsym(g_legado_so, "legado_web_controller_callback");
 
     // 解析 @CName 导出符号 - Markdown 查看器 tsfn 注入 + ArkTS → Kotlin 事件回调 (同 Toast/Media 模式)
+    g_register_main_ui_fn = (legado_register_dispatch_fn) dlsym(g_legado_so, "legado_register_main_ui_fn");
+    g_main_ui_event = (legado_cstr_void_fn) dlsym(g_legado_so, "legado_main_ui_event");
     g_register_markdown_fn = (legado_register_dispatch_fn) dlsym(g_legado_so, "legado_register_markdown_fn");
     g_markdown_event = (legado_cstr_void_fn) dlsym(g_legado_so, "legado_markdown_event");
 
@@ -851,8 +856,8 @@ static napi_value ReportHostException(napi_env env, napi_callback_info info) {
 // 调用方: EntryAbility.onCreate (读 bundleManager.getBundleInfoForSelfSync().versionName),
 // 供关于页显示/复制版本号; Kotlin/Native 无读取应用包信息的 API, 只能由 ArkTS 注入。
 static napi_value RegisterAppVersion(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1] = {nullptr};
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     size_t str_len = 0;
@@ -862,6 +867,11 @@ static napi_value RegisterAppVersion(napi_env env, napi_callback_info info) {
 
     if (load_legado_shared() && g_register_app_version != nullptr) {
         g_register_app_version(buf);
+        bool debug = false;
+        if (argc == 2 && napi_get_value_bool(env, args[1], &debug) == napi_ok && debug) {
+            auto enable = reinterpret_cast<void (*)()>(dlsym(g_legado_so, "legado_enable_debug_trace"));
+            if (enable != nullptr) enable();
+        }
     }
     delete[] buf;
 
@@ -1002,20 +1012,28 @@ static void NotificationCallJs(napi_env env, napi_value js_cb, void* /*context*/
 // C++ dispatch 入口: 由 Kotlin lambda (注入到 OhosNativeBridge.markdownTsfn) 调用。
 // 同 ohos_toast_dispatch: 拷贝 JSON 后 napi_call_threadsafe_function 异步 dispatch 到 ArkTS
 // (MarkdownContent 渲染请求 { content, isDark, fontSize }, fire-and-forget)。
-extern "C" void ohos_markdown_dispatch(const char *json) {
-    if (g_markdown_tsfn == nullptr || json == nullptr) return;
+static void DispatchUiString(napi_threadsafe_function channel, const char *json) {
+    if (channel == nullptr || json == nullptr) return;
     size_t len = strlen(json) + 1;
     char *json_dup = (char *) malloc(len);
     if (json_dup == nullptr) return;
     memcpy(json_dup, json, len);
-    napi_status status = napi_call_threadsafe_function(g_markdown_tsfn, json_dup, napi_tsfn_nonblocking);
+    napi_status status = napi_call_threadsafe_function(channel, json_dup, napi_tsfn_nonblocking);
     if (status != napi_ok) {
         free(json_dup);
     }
 }
 
+extern "C" void ohos_markdown_dispatch(const char *json) {
+    DispatchUiString(g_markdown_tsfn, json);
+}
+
+static void DispatchMainUi(const char *json) {
+    DispatchUiString(g_main_ui_tsfn, json);
+}
+
 // tsfn call-js 回调: 在 ArkTS 主线程执行, 把 JSON 包成 napi string 后调用 ArkTS 回调。
-static void MarkdownCallJs(napi_env env, napi_value js_cb, void * /*context*/, void *data) {
+static void UiStringCallJs(napi_env env, napi_value js_cb, void * /*context*/, void *data) {
     if (data == nullptr) return;
     char *json = static_cast<char *>(data);
     if (js_cb == nullptr || env == nullptr) {
@@ -1270,7 +1288,9 @@ REGISTER_TSFN_CALLBACK(Notification, NotificationCallJs, g_notification_tsfn, g_
 // (Kotlin 包成 (String) -> Unit lambda 存入 OhosNativeBridge.markdownTsfn), 使 KMP MarkdownContent
 // 能跨线程 dispatch 渲染请求到 ArkTS MarkdownBridgeHandler (composeResources 直读内联的 viewer 页面,
 // marked + hljs 渲染)。
-REGISTER_TSFN_CALLBACK(Markdown, MarkdownCallJs, g_markdown_tsfn, g_register_markdown_fn, ohos_markdown_dispatch,
+REGISTER_TSFN_CALLBACK(MainUi, UiStringCallJs, g_main_ui_tsfn, g_register_main_ui_fn, DispatchMainUi,
+    kNoChannelNotify, "registerMainUiCallback: missing Kotlin entry point")
+REGISTER_TSFN_CALLBACK(Markdown, UiStringCallJs, g_markdown_tsfn, g_register_markdown_fn, ohos_markdown_dispatch,
     kNoChannelNotify,
     "registerMarkdownCallback: legado_register_markdown_fn not resolved, tsfn 仅 C++ 侧持有 (KMP MarkdownContent 内容将不渲染)")
 
@@ -1628,24 +1648,32 @@ static napi_value MediaEvent(napi_env env, napi_callback_info info) {
 // napi 包装: markdownEvent(event: string): void
 // ArkTS → Kotlin Markdown 查看器事件回调 (viewer 页面链接点击 → javaScriptProxy → 本函数 →
 // dlsym("legado_markdown_event") → KMP OhosNativeBridge.onMarkdownEvent → 系统浏览器打开)。
-static napi_value MarkdownEvent(napi_env env, napi_callback_info info) {
+static napi_value ForwardUiEvent(napi_env env, napi_callback_info info, legado_cstr_void_fn &handler) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
     size_t str_len = 0;
-    napi_get_value_string_utf8(env, args[0], nullptr, 0, &str_len);
+    if (!argc || napi_get_value_string_utf8(env, args[0], nullptr, 0, &str_len) != napi_ok) return nullptr;
     char *buf = new char[str_len + 1];
     napi_get_value_string_utf8(env, args[0], buf, str_len + 1, &str_len);
 
-    if (load_legado_shared() && g_markdown_event != nullptr) {
-        g_markdown_event(buf);
+    if (load_legado_shared() && handler != nullptr) {
+        handler(buf);
     }
     delete[] buf;
 
     napi_value ret;
     napi_get_undefined(env, &ret);
     return ret;
+}
+
+static napi_value MarkdownEvent(napi_env env, napi_callback_info info) {
+    return ForwardUiEvent(env, info, g_markdown_event);
+}
+
+static napi_value MainUiEvent(napi_env env, napi_callback_info info) {
+    return ForwardUiEvent(env, info, g_main_ui_event);
 }
 
 // napi 包装: ttsEvent(event: string): void
@@ -2614,6 +2642,8 @@ androidx_compose_ui_arkui_init(env, exports
             {"registerWebControllerCallback", nullptr, RegisterWebControllerCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
             {"webControllerCallback", nullptr, WebControllerCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
             // Markdown 查看器 tsfn 回调注册 + ArkTS → Kotlin 事件回调 (composeResources 直读 Web 渲染, 同 Toast/Media 模式)
+            {"registerMainUiCallback", nullptr, RegisterMainUiCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
+            {"mainUiEvent", nullptr, MainUiEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
             {"registerMarkdownCallback", nullptr, RegisterMarkdownCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
             {"markdownEvent", nullptr, MarkdownEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
             // Markdown 查看器 HTML 构建 (运行时 composeResources 直读内联, ArkTS → Kotlin 同步)

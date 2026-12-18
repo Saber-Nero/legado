@@ -12,7 +12,7 @@ import io.legado.app.utils.File
 /**
  * 鸿蒙 (OHOS) 端 [AppDatabase] 单例持有者: **Room KMP + NativeSQLiteDriver 真实数据库**。
  *
- * 鸿蒙 KMP 使用 CPF 的 ohosArm64 目标，并通过 sqlite-framework 的 OHOS 变体接入系统 SQLite。
+ * 鸿蒙 KMP 使用 CPF 的 ohosArm64 目标，通过 sqlite-framework 调用宿主 legado_napi 编入的 SQLite。
  *
  * # 实现要点 (与 jvmMain BundledDatabaseDriver / iosMain IosDatabaseDriver 行为对齐)
  * - **驱动**: [NativeSQLiteDriver] (CPF `androidx.sqlite:sqlite-framework` 的 OHOS 变体)

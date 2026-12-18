@@ -65,7 +65,7 @@ import legado.ui.generated.resources.chapter_list_empty
 import legado.ui.generated.resources.draw
 import legado.ui.generated.resources.ok
 import legado.ui.generated.resources.sure_del
-import org.jetbrains.compose.resources.getString
+import io.legado.app.ui.compose.platform.getAppResourceString
 import org.jetbrains.compose.resources.stringResource
 import io.legado.app.ui.rss.ReadRssUiState as SharedReadRssUiState
 
@@ -309,7 +309,7 @@ fun ReadRssRoute(
                     .also { chapters = it }
             }
             if (list.isEmpty()) {
-                Toasters.get().toast(getString(Res.string.chapter_list_empty))
+                Toasters.get().toast(getAppResourceString(Res.string.chapter_list_empty))
                 return@launch
             }
             IntentData.chapterList = list

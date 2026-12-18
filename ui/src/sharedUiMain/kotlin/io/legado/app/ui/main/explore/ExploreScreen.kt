@@ -268,7 +268,7 @@ fun ExploreScreen(
                 contentPadding = PaddingValues(
                     start = DesignTokens.spacingMd,
                     end = DesignTokens.spacingMd,
-                    bottom = navBarBottom
+                    bottom = navBarBottom + io.legado.app.ui.main.LocalFloatingBarInset.current
                 ),
             ) {
                 if (pinned.isNotEmpty()) {

@@ -188,6 +188,15 @@ fun BookshelfScreen(
         remember { { group -> currentOnGroupLongClick.value(group) } }
     val currentOnRefresh = rememberUpdatedState<() -> Unit>({ viewModel.upToc() })
     val stableOnRefresh: () -> Unit = remember { { currentOnRefresh.value() } }
+    val native = io.legado.app.ui.main.LocalNativeMainUi.current
+    if (native != null) {
+        native.Shelf(
+            viewModel, modifier, remember(configTick) { appConfig.bookshelfShowGroupCount },
+            gotoTopTick, { onBookClick(it, null) }, { onBookLongClick(it, null) },
+            stableOnGroupLongClick, actions,
+        )
+        return
+    }
     // 分组样式分流 (对照 MainActivity.getFragmentId: bookGroupStyle==1 走 BookshelfFragment2)
     if (remember(configTick) { appConfig.bookGroupStyle } == 1) {
         BookshelfScreen2(

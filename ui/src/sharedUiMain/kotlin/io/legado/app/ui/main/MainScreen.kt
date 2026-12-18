@@ -42,6 +42,12 @@ package io.legado.app.ui.main
  */
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -190,6 +196,7 @@ fun MainScreen(
         }
     }
 
+    val native = LocalNativeMainUi.current
     if (useNavRail) {
         Row(Modifier.fillMaxSize()) {
             MainNavRail(
@@ -201,6 +208,18 @@ fun MainScreen(
                 labelMode = bottomBarLabelMode,
             )
             pager(Modifier.fillMaxHeight().weight(1f))
+        }
+    } else if (native != null) {
+        val slotHeight = bottomBarHeight.coerceIn(56, 72) + 24
+        val inset = slotHeight.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+            CompositionLocalProvider(LocalFloatingBarInset provides inset) {
+                pager(Modifier.fillMaxSize())
+            }
+            native.BottomBar(
+                visibleTags, pagerState.currentPage, onSelectPage, onReselect,
+                bottomBarIconSize, slotHeight, bottomBarLabelMode,
+            )
         }
     } else {
         Column(Modifier.fillMaxSize()) {

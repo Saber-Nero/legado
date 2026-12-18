@@ -241,7 +241,9 @@ fun BookSourceManageRoute(
     }
 
     // dispatch 类接入 ScreenModel; 导航类走 navigator; 平台专属委托 PlatformCapabilityProviders
-    val callbacks = remember(navigator, screenModel) {
+    val native = io.legado.app.ui.main.LocalNativeMainUi.current
+    var scanned by remember { mutableStateOf<String?>(null) }
+    val callbacks = remember(navigator, screenModel, native) {
         BookSourceListCallbacks(
             onBack = {
                 // 对照 app 端 finish(): searchKey 非空时清空搜索, 空时退出
@@ -316,6 +318,10 @@ fun BookSourceManageRoute(
                 }
             },
             onImportOnline = { showUrlInput = true },
+            onScanSource = if (native == null) null else ({
+                scope.launch { scanned = native.scanSource() }
+                Unit
+            }),
             onGroupManage = { showGroupManage = true },
             onHelp = { showHelp = true },
             onSelectActions = {
@@ -388,6 +394,25 @@ fun BookSourceManageRoute(
     }
 
     // 在线导入 URL 输入对话框 (对照 app 端 showImportDialog)
+    scanned?.let { value ->
+        io.legado.app.ui.dialog.TextInputDialog(
+            title = "确认导入书源", initialValue = value,
+            onDismiss = { scanned = null },
+            onConfirm = { input ->
+                scanned = null
+                val text = input.trim()
+                if (text.startsWith("https://", true) || text.startsWith("http://", true) ||
+                    text.startsWith("[") || text.startsWith("{")
+                ) {
+                    val vm = ImportBookSourceViewModelShared(scope)
+                    importVm = vm
+                    vm.importSource(text)
+                } else {
+                    io.legado.app.help.toast.Toasters.get().toast("请使用书源网址或 JSON 二维码")
+                }
+            },
+        )
+    }
     if (showUrlInput) {
         OnlineImportUrlDialog(
             recordKey = "bookSourceRecordKey",

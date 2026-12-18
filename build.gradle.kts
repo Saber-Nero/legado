@@ -122,6 +122,22 @@ val stageLinkTask = ":ui:link${ohosBuildTypeCapitalized}SharedOhosArm64"
 val stagedLibDir = ohosLibsDir.asFile
 val stagedIncludeDir = ohosIncludeDir.asFile
 
+// CPF 的 OhosAssetReader 按生成的 Res 包名从 HAP rawfile 读取资源。
+val stageOhosComposeResources = tasks.register<Sync>("stageOhosComposeResources") {
+    into(layout.projectDirectory.dir("ohosApp/entry/src/main/resources/rawfile/composeResources"))
+    mapOf(
+        ":ui" to "legado.ui.generated.resources",
+        ":modules:treeview" to "io.legado.treeview.generated.resources",
+    ).forEach { (module, resourcePackage) ->
+        dependsOn("$module:prepareComposeResourcesTaskForCommonMain")
+        from(project(module).layout.buildDirectory.dir(
+            "generated/compose/resourceGenerator/preparedResources/commonMain/composeResources"
+        )) {
+            into(resourcePackage)
+        }
+    }
+}
+
 val stageOhosNativeLibraries = tasks.register<Copy>("stageOhosNativeLibraries") {
     group = "ohos"
     description = "Build and stage CPF-KMP-CMP OHOS shared library and generated API header."
@@ -130,7 +146,7 @@ val stageOhosNativeLibraries = tasks.register<Copy>("stageOhosNativeLibraries") 
     val sharedOutputDir = ohosSharedOutputDir
     val buildType = stageBuildType
     if ("arm64-v8a" in abis) {
-        dependsOn(stageLinkTask)
+        dependsOn(stageLinkTask, stageOhosComposeResources)
     }
     into(ohosAppDir)
     if ("arm64-v8a" in abis) {

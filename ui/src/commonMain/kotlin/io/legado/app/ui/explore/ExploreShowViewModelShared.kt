@@ -762,7 +762,9 @@ class ExploreShowViewModelShared(
                     books = books.values.toList(),
                     hasNextPage = pager.hasNextPage,
                     loading = false,
-                    error = e.stackTraceStr,
+                    error = if (e.message?.contains("Reason: SSL connect error", ignoreCase = true) == true) {
+                        "无法与「${request.source.bookSourceName}」建立 HTTPS 连接，尚未获取网页。请切换网络后重试，或更换书源。"
+                    } else e.stackTraceStr,
                 )
             }
         }

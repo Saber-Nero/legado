@@ -161,6 +161,7 @@ object PunctuationTrimmer {
         words: List<String>,
         widths: List<Float>,
         cnCharWidth: Float,
+        trimOpening: Boolean = true,
     ): TrimResult {
         val size = words.size
         if (size < 2 || cnCharWidth <= 0f) return TrimResult(widths, null)
@@ -171,7 +172,7 @@ object PunctuationTrimmer {
         for (i in 0 until size) {
             if (!isFullWidth(widths[i], cnCharWidth)) continue
             when (category(words[i])) {
-                CAT_OPENING -> if (i > 0 && triggersOpening(words[i - 1])) {
+                CAT_OPENING -> if (trimOpening && i > 0 && triggersOpening(words[i - 1])) {
                     out = writeWidth(out, widths, i, half)
                     offsets = writeOffset(offsets, size, i, -half)
                 }
@@ -201,11 +202,13 @@ object PunctuationTrimmer {
         widths: List<Float>,
         drawOffsets: List<Float>?,
         cnCharWidth: Float,
+        trimOpening: Boolean = true,
     ): TrimResult? {
         val size = words.size
         if (size == 0 || cnCharWidth <= 0f) return null
         val half = cnCharWidth / 2f
-        val headTrim = category(words[0]) == CAT_OPENING && isFullWidth(widths[0], cnCharWidth)
+        val headTrim = trimOpening && category(words[0]) == CAT_OPENING &&
+            isFullWidth(widths[0], cnCharWidth)
         // 单簇行不裁行尾：裁了既不省空间也不改变观感，只会让 desiredWidth 少半字
         val tailTrim = size > 1 && category(words[size - 1]) == CAT_CLOSING &&
             isFullWidth(widths[size - 1], cnCharWidth)

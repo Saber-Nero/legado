@@ -1,5 +1,6 @@
 package io.legado.app.ui.book.read
 
+import io.legado.app.constant.DebugTrace
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -65,6 +66,7 @@ import io.legado.app.utils.systemCurrentTimeMillis
 import io.legado.app.utils.systemNanoTime
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
@@ -343,7 +345,14 @@ object ReaderPlatformProviders {
  */
 class ReaderScreenModel(
     layoutConfig: ReadBookViewModelShared.LayoutConfig = ReadBookViewModelShared.LayoutConfig.DEFAULT,
+    waitForViewport: Boolean = false,
 ) : ScreenModel {
+
+    private val firstViewport = if (waitForViewport) CompletableDeferred<Unit>() else null
+
+    fun onViewportReady() {
+        firstViewport?.complete(Unit)
+    }
 
     // 自管 scope（与 TocScreenModel 一致，异常兜底见 screenModelScope）
     private val scope = screenModelScope("阅读")
@@ -1088,6 +1097,7 @@ class ReaderScreenModel(
         // 结束, 各提交点 ensureActive 兼兑现 (loadBook 是同步 IO 不响应取消)。
         // 换书交接: 归属取自旧『已生效身份』; 请求身份为路由冻结键 (无键时按请求书快照)。
         // 同书同源只换章节属轻量定位, 不清理也不保存。
+        viewModel.beginOpenTrace()
         contentRequests.value = ContentRequest(
             book = book,
             key = routeKey ?: BookContentKey(book.bookUrl, book.origin),
@@ -1155,6 +1165,7 @@ class ReaderScreenModel(
         try {
             // 4) IO 准备 (含换内容的既有文件缓存动作)
             var failure: Throwable? = null
+            val prepareStart = DebugTrace.start()
             val prepared = withContext(IoDispatcher) {
                 if (isContentSwitch) readBook.clearTextFileCacheForSwitch()
                 try {
@@ -1184,6 +1195,8 @@ class ReaderScreenModel(
                     AppDbProviders.get().bookChapterDao.getChapterCount(target.bookUrl)
                 }
             }
+            DebugTrace.elapsed(prepareStart) { "book_prepare chapters=$preparedChapterCount local=${target.isLocal} fallback=${prepared == null}" }
+            firstViewport?.await()
             // 5) Main 核权后成组接纳 (无 DB/文件 IO), 再走原目录链装载
             withContext(mainDispatcher) {
                 ensureActive()
@@ -1461,6 +1474,7 @@ class ReaderScreenModel(
      * 供 Toc/书签结果回传后调用。
      */
     fun openChapter(index: Int, pos: Int? = null) {
+        DebugTrace.event("ACTION") { "toc_select from=${viewModel.durChapterIndex.value + 1} to=${index + 1} pos=${pos ?: 0}" }
         // 走 VM.openChapter (对照原版 ReadBookActivity 的 viewModel.openChapter): 跳章位置
         // 与装载一起进 VM, 由装载任务在装载前落位; 直调 loadChapter 会丢这条语义。
         // 页内选章是最新接纳者: 与提交事务同一门禁排序, 使在飞目录选章 handoff 请求失权
@@ -1469,6 +1483,7 @@ class ReaderScreenModel(
     }
 
     override fun onPreRemoved() {
+        DebugTrace.event("READ") { "leave chapter=${viewModel.durChapterIndex.value + 1} pos=${viewModel.durChapterPos.value}" }
         // 导航 pop 动画开始前先落库 (对照原版返回键按下即 onPause → ReadBook.saveRead):
         // 不等动画播完后的 retain → onCleared, 退出阅读回书架立即可见最新进度。
         // 只落库不 WebDav 上传: 上传由 onCleared 的 uploadProgress 触发一次, 避免双上传;

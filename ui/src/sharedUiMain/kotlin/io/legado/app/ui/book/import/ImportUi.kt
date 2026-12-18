@@ -41,7 +41,7 @@ import io.legado.app.utils.ColorUtils
 import io.legado.app.utils.ConvertUtils
 import io.legado.app.model.fileBook.LocalMediaDirType
 import io.legado.app.ui.root.ImportStageHost
-import org.jetbrains.compose.resources.getString
+import io.legado.app.ui.compose.platform.getAppResourceString
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.ic_book_has
 import legado.ui.generated.resources.ic_folder
@@ -298,11 +298,11 @@ fun ImportMenuItem(text: String, onClick: () -> Unit) {
  */
 internal suspend fun chooseMediaDirType(stages: ImportStageHost): LocalMediaDirType? {
     val selected = stages.choose(
-        getString(Res.string.import_media_dir),
+        getAppResourceString(Res.string.import_media_dir),
         listOf(
-            getString(Res.string.explore_style_video),
-            getString(Res.string.audio),
-            getString(Res.string.book_type_comic),
+            getAppResourceString(Res.string.explore_style_video),
+            getAppResourceString(Res.string.audio),
+            getAppResourceString(Res.string.book_type_comic),
         ),
     ) ?: return null
     return when (selected) {

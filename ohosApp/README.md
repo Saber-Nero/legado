@@ -1,6 +1,6 @@
 # 鸿蒙开发与 Mac 环境迁移
 
-本文记录 2026-12-11 在 Apple Silicon Mac 上的实际配置与验证结果，方便换电脑继续开发。
+本文记录 2026-12-14 在 Apple Silicon Mac 上的实际配置与验证结果，方便换电脑继续开发。
 使用 VS Code 编辑，使用 DevEco Studio 提供的 SDK 和 `devecocli` 构建、签名、部署。
 
 新克隆仓库需先在根目录执行以下命令，生成被 Git 忽略的本机配置；已有签名配置时不会覆盖：
@@ -9,36 +9,17 @@
 cp -n ohosApp/build-profile.example.json5 ohosApp/build-profile.json5
 ```
 
-## 当前进度与未解决问题
+## 3.0 启动图标后闪退的排查
 
-| 项目 | 验证结果 |
-| --- | --- |
-| Kotlin/Native 鸿蒙 debug 共享库 | 构建成功，已生成 `.so` 和 API 头文件 |
-| HAP 编译、打包、签名 | 成功 |
-| Mate 80 Pro 无线调试安装 | 成功；设备系统由用户确认为 HarmonyOS 7 |
-| Ability 启动命令 | 成功 |
-| 应用界面与数据库 | **尚未正常运行**，启动时原生库加载失败 |
+在 Mate 80 Pro（HarmonyOS 7）上，安装和 Ability 启动命令都可能成功，随后进程才退出。
+重新构建并覆盖安装后，检查是否能进入书架，并对照本次启动时间查看崩溃日志。
 
-启动日志中的关键错误：
+- `sqlite3_db_config: symbol not found` 表示 CPF 的 NativeSQLiteDriver 缺少原生实现。CMake 从 [SQLite 官方站点](https://www.sqlite.org/download.html) 下载 SQLite 3.55.0 源码，校验 SHA3-256 后编入 `legado_napi`。首次构建需能访问 www.sqlite.org。
+- 找不到 `values-zh/strings.commonMain.cvr` 时，检查 HAP 的 `resources/rawfile/composeResources`。根任务 `stageOhosNativeLibraries` 会通过 `stageOhosComposeResources` 同步 ui 和 treeview 的资源。Markdown 资源在页面加载后读取。
+- `legado_register_providers` 发生 SIGSEGV 时，核对生成头文件和 C++ 函数签名。`@CName` 导出使用顶层函数，避免 Kotlin 对象额外的接收者参数。
+- `IrLinkageError` 提示缺少 `FontCollection` 时，检查根目录 `gradle.properties` 的 `kotlin.native.cacheKind.ohosArm64=none`。当前 CPF 的 ui-text 独立缓存无法解析融合渲染库的字体符号。关闭该目标的缓存会增加链接时间。
 
-```text
-Error relocating .../liblegado_shared.so: sqlite3_db_config: symbol not found
-load module default/legado_napi failed
-[LegadoCompose] controller creation failed: {}
-```
-
-手机实际显示 `Compose controller creation failed: {}`，不能把安装成功或 Ability 启动成功当作运行验证通过。
-
-已定位：
-
-- `data/src/ohosMain/kotlin/io/legado/app/data/OhosDatabaseDriver.kt` 使用 CPF `NativeSQLiteDriver`。
-- `sqlite-framework` 的 OHOS CInterop 引用了 `sqlite3_*` 原生函数。
-- 已构建的 `liblegado_shared.so` 中包含未解析的 `sqlite3_db_config`、`sqlite3_open_v2`、`sqlite3_prepare16_v2` 等符号。
-- 共享库的 `DT_NEEDED` 中没有 SQLite 库；`entry/src/main/cpp/CMakeLists.txt` 当前编译了 QuickJS，但没有提供 SQLite 实现。
-
-下一步应检查 CPF SQLite 驱动要求的原生链接方式，为 OHOS 打包真实且 ABI 匹配的 SQLite 实现。
-尚未实施该修复，也尚未选定 SQLite 来源或版本。不要用空函数替代数据库接口，也不要把 Android/Linux 的二进制直接当作 OHOS 库使用。
-修复后需重新验证原生库加载、首屏显示、数据库打开和基本读写。
+2026-12-14 真机验证通过。覆盖安装后首次启动和停止进程后冷启动均显示中文书架，显示“全部(0)”。调试沙盒中已生成 `legado.db`、`legado.db-wal` 和 `legado.db-shm`。未验证旧库迁移和添加书籍后的持久化。
 
 ## 本次修复
 
@@ -181,6 +162,7 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 
 ```bash
 devecocli log --device "$LEGADO_DEVICE" --bundle-name shutiao.reader.debug --from 5m --tail 150
+devecocli log --device "$LEGADO_DEVICE" --crash --bundle-name shutiao.reader.debug
 ```
 
 ## VS Code 配置迁移
@@ -196,26 +178,8 @@ devecocli log --device "$LEGADO_DEVICE" --bundle-name shutiao.reader.debug --fro
 
 ## 提交与本地文件边界
 
-本次适合提交的文件：
-
-```text
-.gitignore
-ohosApp/build-profile.example.json5
-ohosApp/README.md
-ohosApp/entry/hvigorfile.ts
-ohosApp/entry/src/main/module.json5
-```
-
-`ohosApp/build-profile.json5` 已改为不受 Git 跟踪的本机文件，由 `.gitignore` 排除。
-仓库仅保留无签名的 `build-profile.example.json5` 模板；迁移这项规则时，需要一并提交旧配置的跟踪删除和新模板。
-请选择性暂存：
-
-```bash
-git add .gitignore ohosApp/build-profile.example.json5 ohosApp/README.md \
-  ohosApp/entry/hvigorfile.ts ohosApp/entry/src/main/module.json5
-git diff --cached --stat
-git diff --cached
-```
+仓库保留无签名的 `ohosApp/build-profile.example.json5` 模板。每台 Mac 独立生成 `ohosApp/build-profile.json5` 并配置签名。
+自动生成的 `entry/src/main/resources/rawfile/composeResources/` 由 Gradle 同步，直接修改会被覆盖。
 
 不提交本机签名配置、证书、私钥、密码、`local.properties`、`.vscode`、截图和原始设备日志。
 `.gradle`、`~/.konan`、`oh_modules`、补丁 JAR、生成头文件、`.so` 和 HAP 均为本机依赖或构建产物；新电脑按步骤重新生成即可。
@@ -227,3 +191,26 @@ Git 也不会迁移手机里的书架、书籍、书源和阅读记录，如需�
 - 数据库驱动：`../data/src/ohosMain/kotlin/io/legado/app/data/OhosDatabaseDriver.kt`。
 - 宿主初始化：`entry/src/main/ets/entryability/EntryAbility.ets`、`entry/src/main/ets/pages/Index.ets`。
 - 原公司 Mac 的详细构建日志、启动日志和截图在被忽略的 `.vscode/` 目录中；关键诊断已摘录到本文，新电脑不依赖这些本地文件。
+
+## 真机调试日志
+
+仅 `shutiao.reader.debug` 包自动启用。书架右上角菜单 → 日志 → 调试，可刷新最近 300 条或清空调试日志。普通日志、调试日志与关于页的崩溃日志分别管理。调试日志独立于“记录日志”开关，无需开启 Web 服务。
+
+在仓库根目录执行，地址变化时用手机当前的无线调试地址替换环境变量。
+
+```bash
+export LEGADO_OHOS_DEVICE=192.168.10.26:40233
+bash scripts/ohos-logs.sh logs 120
+bash scripts/ohos-logs.sh read 80
+bash scripts/ohos-logs.sh perf 50
+bash scripts/ohos-logs.sh net 30
+bash scripts/ohos-logs.sh crash 60
+```
+
+前三类及网络日志按时间顺序返回筛选后的最后 N 行，崩溃日志返回每个文件的前 N 行。默认 120 行。复现前可用 `bash scripts/ohos-logs.sh clear-logs` 清除两份调试文件。仅在确认不再需要崩溃现场时使用 `bash scripts/ohos-logs.sh clear-crash`。应用运行中可能立即产生新记录。
+
+- `APP`、`NAV`、`ACTION`、`SERVICE` 记录生命周期、路由切换、书架及目录操作和 Web 服务通知状态。
+- `READ`、`PERF`、`ERROR` 记录章号（从 1 开始）、章内位置、缓存命中、正文处理、排版和异常类型。`book_open_to_pages` 从模型提交打开请求到正文页数据就绪，不包含屏幕绘制。`chapter_content` 包含读取缓存的耗时。
+- `NET` 记录原生 KMP HTTP 请求方法、响应码或错误类型与耗时。不会记录 URL、请求头、书名或正文。系统崩溃原文可能含敏感信息，分享前请检查。
+- `STALL` 仅在前台每秒采样一次主线程调度等待，超过或等于 200 ms 时记录，可能漏掉短暂停顿。
+- 文件位于应用私有 `files/diagnostics/`，单文件约 512 KiB，保留当前与上一份。异步队列满时丢弃新记录，下一次写入记录 dropped 数量。行首是 Unix 毫秒时间戳和本地时刻。

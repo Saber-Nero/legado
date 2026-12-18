@@ -2,6 +2,7 @@
 
 package io.legado.app.napi
 
+import io.legado.app.constant.DebugTrace
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.NotificationId
 import io.legado.app.help.config.NativeSystemTheme
@@ -92,6 +93,9 @@ internal object OhosPlatformEventChannel {
             KS_JSON.decodeFromString(OhosPlatformEventPayload.serializer(), eventJson)
         }.getOrNull() ?: return
 
+        if (payload.type == "lifecycle") {
+            (DebugTrace.store as? io.legado.app.OhosDebugTrace)?.visibility(payload.event == "onForeground")
+        }
         when (payload.type) {
             "lifecycle" -> when (payload.event) {
                 "onForeground" -> OhosAppLifecycle.dispatch(OhosLifecycleEvent.ON_FOREGROUND)

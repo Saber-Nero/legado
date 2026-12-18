@@ -1,5 +1,6 @@
 package io.legado.app
 
+import io.legado.app.constant.DebugTrace
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.Surface
 import androidx.compose.runtime.Composable
@@ -13,6 +14,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.window.ComposeArkUIViewController
+import io.legado.app.ui.compose.platform.updateStringEnvironment
+import org.jetbrains.compose.resources.rememberResourceEnvironment
 import io.legado.app.constant.AppLog
 import io.legado.app.help.AppWebDavShared
 import io.legado.app.help.config.LocalReadConfigProviders
@@ -83,6 +86,8 @@ import kotlin.experimental.ExperimentalNativeApi
 @CName("MainArkUIViewController")
 fun MainArkUIViewController(env: napi_env): napi_value {
     initMainHandler(env)
+    (DebugTrace.store as? OhosDebugTrace)?.monitor()
+    DebugTrace.event("APP") { "controller_ready" }
     return ComposeArkUIViewController(env) {
         MainOhos()
     }
@@ -97,6 +102,8 @@ fun MainOhos() {
     // 依赖 DefaultDataResourceProvider)。
     remember { registerComposeDefaultDataResourceProvider() }
     remember { registerOhosProviders() }
+    val environment = rememberResourceEnvironment()
+    SideEffect { updateStringEnvironment(environment) }
     // 注册平台能力 (供 shared LegadoApp 经 PlatformCapabilityProviders.get() 取能力)
     remember { PlatformCapabilityProviders.register(OhosPlatformCapabilities) }
     // 注册平台服务 (11 项能力经 napi 桥接 ArkTS, 供 shared LegadoApp 经 PlatformServiceProviders.get() 取用)
@@ -140,7 +147,12 @@ fun MainOhos() {
     // 实例来自全局注册 (须在 registerOhosProviders 之后), 与设置弹窗读写同一份配置
     val readConfigProviders = remember { ReadConfigProviders() }
 
+    androidx.compose.runtime.DisposableEffect(navigator) {
+        OhosMainUi.back = { io.legado.app.ui.compose.platform.performBack(navigator) }
+        onDispose { OhosMainUi.back = null }
+    }
     CompositionLocalProvider(
+        io.legado.app.ui.main.LocalNativeMainUi provides OhosMainUi,
         LocalThemeStoreProvider provides themeStoreProvider,
         LocalAppConfigProvider provides appConfigProvider,
         LocalEventBusProvider provides eventBusProvider,

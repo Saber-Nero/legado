@@ -1,5 +1,6 @@
 package io.legado.app.ui.root
 
+import io.legado.app.constant.DebugTrace
 import io.legado.app.constant.AppLog
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -201,6 +202,7 @@ class AppNavigator(
         // 挡视线, 观感更差 (2026-09 实测回退)。
         // 注: 弹新 Overlay 不走本逻辑 —— 对话框之间默认叠放, 见 [showOverlay]。
         dismissDialogOverlays()
+        DebugTrace.event("NAV") { "push from=${current.route::class.simpleName} to=${route::class.simpleName}" }
         val result = routeBackStack.pushWithLaunchMode(
             route = route,
             resultKey = resultKey,
@@ -272,6 +274,7 @@ class AppNavigator(
         val removed = routeBackStack.peek()
         val popped = routeBackStack.pop()
         if (popped) {
+            DebugTrace.event("NAV") { "pop to=${currentEntry.route::class.simpleName}" }
             removed?.let { removedEntry ->
                 targetedResults.remove(removedEntry.id)?.close()
                 refreshHandlers.remove(removedEntry.id)

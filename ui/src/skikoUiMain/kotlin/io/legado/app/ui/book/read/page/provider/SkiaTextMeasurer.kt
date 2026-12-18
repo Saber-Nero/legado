@@ -38,6 +38,7 @@ class SkiaTextMeasurer(
     override val letterSpacingPx: Float = 0f,
     val fontDescription: ReaderFontDescription,
     typeface: Typeface? = readerTypeface(fontDescription),
+    override val trimOpeningPunctuation: Boolean = true,
 ) : TextMeasurer {
 
     val weight: Int get() = fontDescription.weight
@@ -223,7 +224,7 @@ internal expect val readerFontFamilies: Array<String?>
 internal expect val readerFallbackLocaleTags: Array<String>
 
 /** 注册真实字形度量器 (三端 provider 注册入口; 未注册回退 SimpleTextMeasurer 等宽近似)。 */
-fun registerSkiaTextMeasurer() {
+fun registerSkiaTextMeasurer(trimOpeningPunctuation: Boolean = true) {
     TextMeasurerProviders.register { textSizePx, letterSpacingPx, fontPath, weight ->
         val description = readerFontDescription(fontPath, weight)
         SkiaTextMeasurer(
@@ -231,6 +232,7 @@ fun registerSkiaTextMeasurer() {
             letterSpacingPx = letterSpacingPx,
             fontDescription = description,
             typeface = SkiaTextMeasurer.readerTypeface(description),
+            trimOpeningPunctuation = trimOpeningPunctuation,
         )
     }
 }

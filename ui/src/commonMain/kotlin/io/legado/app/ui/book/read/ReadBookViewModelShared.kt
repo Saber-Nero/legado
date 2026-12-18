@@ -1,5 +1,6 @@
 package io.legado.app.ui.book.read
 
+import io.legado.app.constant.DebugTrace
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
@@ -56,6 +57,7 @@ import io.legado.app.ui.book.read.ReadBookViewModelShared.LayoutConfig.Companion
 import io.legado.app.ui.book.read.page.PageDelegateShared
 import io.legado.app.ui.book.read.page.ReaderFontWeights
 import io.legado.app.ui.book.read.page.entities.TextChapterShared
+import io.legado.app.ui.book.read.page.entities.isReadablePagedChapter
 import io.legado.app.ui.book.read.page.entities.TextLine
 import io.legado.app.ui.book.read.page.entities.TextPage
 import io.legado.app.ui.book.read.page.entities.column.TextColumn
@@ -253,6 +255,14 @@ class ReadBookViewModelShared(
     val underlineBookmarks: StateFlow<List<Bookmark>> = chapterHighlightState.underlineBookmarks
 
     // region 页面状态流：外部只读 StateFlow，适配 Compose 重组
+    private val openStart = kotlinx.atomicfu.atomic(0L)
+
+    fun beginOpenTrace() {
+        if (DebugTrace.store == null) return
+        openStart.value = DebugTrace.start()
+        DebugTrace.event("READ") { "book_open" }
+    }
+
     private val _curTextPage = MutableStateFlow<TextPage?>(null)
     val curTextPage: StateFlow<TextPage?> = _curTextPage.asStateFlow()
 
@@ -1690,10 +1700,13 @@ class ReadBookViewModelShared(
             // 与 app ReadBook.loadContent 一致：正文 IO 前先并行启动段评数请求，正文缓存命中也不阻塞。
             val countDeferred = startReviewCountFetchAsync(book, chapter)
             // 正文缓存读取是同步文件 IO (JvmBookStorage.readAllBytes, MB 级), 必须切 IO 线程
+            val readStart = DebugTrace.start()
             val cached = withContext(IoDispatcher) {
                 BookHelpShared.getContent(book, chapter)
             }
+            DebugTrace.elapsed(readStart) { "chapter_read chapter=${index + 1} local=${book.isLocal} hit=${cached != null}" }
             val content = cached ?: downloadAwait(book, chapter)
+            DebugTrace.elapsed(readStart) { "chapter_content chapter=${index + 1} chars=${content.length} current=${index == readBook.durChapterIndex.value}" }
             // 本次装载已被同章新任务替换 (带完成动作的跳章): 旧装载不得把内容刷进滑窗,
             // 也不得触发它自己的完成动作
             if (!loadGuard.isCurrentJob(index, loadJob)) return
@@ -1717,6 +1730,7 @@ class ReadBookViewModelShared(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            DebugTrace.event("ERROR") { "chapter_load chapter=${index + 1} type=${e::class.simpleName}" }
             AppLog.put("加载正文出错\n${e.message}", e)
             // 正文处理/排版抛错也要落占位章: 不落则上面铺的"加载数据中…"永不被替换, 阅读页
             // 永久卡住, 等本章排版的调用方 (skipToSearch) 也永远等不到本章。
@@ -1897,6 +1911,7 @@ class ReadBookViewModelShared(
             ) return
         }
         if (!isInChapterWindow(chapter.index, readBook.durChapterIndex.value)) return
+        val processStart = DebugTrace.start()
         val processor = ContentProcessorProviders.get()
         val displayTitle = chapter.getDisplayTitle(
             processor.getTitleReplaceRules(book),
@@ -1918,6 +1933,8 @@ class ReadBookViewModelShared(
         val imageResolver = ImageResolverProviders.createOrNull(
             book, chapter, readBook.bookSource.value,
         )
+        DebugTrace.elapsed(processStart) { "process chapter=${chapter.index + 1} paragraphs=${bookContent.textList.size}" }
+        val layoutStart = DebugTrace.start()
         val textChapter = layoutUntilCurrent(chapter.index, book, loadJob) { config ->
             val pages = buildLayout(config).layout(
                 displayTitle = displayTitle,
@@ -1938,6 +1955,7 @@ class ReadBookViewModelShared(
             ).also { created -> pages.forEach { it.textChapter = created } }
         } ?: return
         // 缓存已处理内容，视口变化时只重排版
+        DebugTrace.elapsed(layoutStart) { "layout chapter=${chapter.index + 1} pages=${textChapter.pages.size}" }
         processedContentCache[chapter.index] = ProcessedChapterContent(
             chapter = chapter,
             displayTitle = displayTitle,
@@ -2772,8 +2790,32 @@ class ReadBookViewModelShared(
         userAction: Boolean = true,
     ) {
         if (index !in 0 until readBook.chapterSize) return
+        // 目录点选相邻章时复用翻章滑窗。带位置、完成回调或目录重排后的请求仍走完整装载。
+        val current = readBook.durChapterIndex.value
+        if (userAction && durChapterPos == 0 && success == null && readBook.msg == null &&
+            index < readBook.simulatedChapterSize && readBook.activeChapterUrl != null
+        ) {
+            val neighbor = when (index) {
+                current + 1 -> readBook.nextTextChapter.value
+                current - 1 -> readBook.prevTextChapter.value
+                else -> null
+            }
+            val cached = processedContentCache[index]?.chapter
+            if (neighbor?.isReadablePagedChapter(index) == true && cached != null &&
+                cached.url == readBook.chapterList.value.getOrNull(index)?.url
+            ) {
+                DebugTrace.event("READ") { "reuse_neighbor chapter=${index + 1}" }
+                if (index > current) moveToNextChapter(resetOffset = true)
+                else moveToPrevChapter(toLast = false, resetOffset = true)
+                return
+            }
+        }
         if (userAction) markUserChapterSelection()
         readBook.progressState {
+            if (index != readBook.durChapterIndex.value) {
+                readBook.clearTextChapter()
+                loadGuard.cancelOutside(index)
+            }
             readBook.clearActiveChapterLocked()
             // 对照原版 openChapter 的无条件 `durChapterPos = durChapterPos`: 同章时也落位
             // (装载分支只在跳章时写位置, 同章重载会保留旧 durChapterPos)
@@ -2999,6 +3041,13 @@ class ReadBookViewModelShared(
             readBook.updateDurChapterPos(textChapter.lastReadLength)
         }
         syncPageFlows()
+        if (DebugTrace.store != null) {
+            val index = textChapter.chapterIndex
+            DebugTrace.event("READ") { "pages_ready chapter=${index + 1} pos=${readBook.durChapterPos.value} pages=${pageList.size}" }
+            if (textChapter.isReadablePagedChapter(index)) {
+                DebugTrace.elapsed(openStart.getAndSet(0L)) { "book_open_to_pages chapter=${index + 1}" }
+            }
+        }
         // 对照 app 端 contentLoadFinish → curPageChanged → preDownload
         preDownload()
     }

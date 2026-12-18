@@ -15,7 +15,7 @@ import io.legado.app.model.webBook.mergeExploreOptionDefinitions
 import io.legado.app.model.webBook.pluginFilterSessionOf
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.home_source_invalid
-import org.jetbrains.compose.resources.getString
+import io.legado.app.ui.compose.platform.getAppResourceString
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineScope
@@ -268,7 +268,7 @@ class HomeViewModelShared(
             val source = appDb.bookSourceDao.getBookSource(section.sourceUrl)
             if (source == null) {
                 // 源查不到: 与原版 home_source_invalid 同口径的失败详情
-                val missingSource = getString(Res.string.home_source_invalid)
+                val missingSource = getAppResourceString(Res.string.home_source_invalid)
                 synchronized(state.stateLock) {
                     if (state.sectionGenerations[id] == generation) {
                         _sectionErrorChangedFlow.tryEmit(
@@ -487,7 +487,7 @@ class HomeViewModelShared(
             val source = appDb.bookSourceDao.getBookSource(section.sourceUrl)
             if (source == null) {
                 // 源查不到: 与原版 home_source_invalid 同口径的失败详情
-                val missingSource = getString(Res.string.home_source_invalid)
+                val missingSource = getAppResourceString(Res.string.home_source_invalid)
                 val terminal = synchronized(state.stateLock) {
                     if (state.infiniteGeneration != generation) false
                     else {

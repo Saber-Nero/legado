@@ -40,7 +40,7 @@ import kotlinx.coroutines.withContext
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.start_read
 import legado.ui.generated.resources.unsupport_archivefile_entry
-import org.jetbrains.compose.resources.getString
+import io.legado.app.ui.compose.platform.getAppResourceString
 
 /**
  * 远程书籍 VM 共享核心 (KMP 版, commonMain)。
@@ -505,7 +505,7 @@ class RemoteBookViewModelShared(
                 else -> {
                     // 选择项显示解码后的条目名, 选中的仍是该条目的原始定位键
                     val index = stages.choose(
-                        getString(Res.string.start_read), files.map { it.displayName }
+                        getAppResourceString(Res.string.start_read), files.map { it.displayName }
                     ) ?: return@launch
                     files.getOrNull(index)
                         ?.let { openArchiveEntry(book, it, archiveSize, remoteBook.path) }
@@ -541,7 +541,7 @@ class RemoteBookViewModelShared(
             AppLog.put("导入压缩包书籍失败\n${e.message ?: e}", e, true)
             return
         } ?: run {
-            Toasters.get().toast(getString(Res.string.unsupport_archivefile_entry))
+            Toasters.get().toast(getAppResourceString(Res.string.unsupport_archivefile_entry))
             return
         }
         // 先直接保存; 仅保存位置类失败时让用户选定目录后再保存一次 (不再读包)
@@ -572,7 +572,7 @@ class RemoteBookViewModelShared(
             book != null -> onStartRead(book, sourcePath)
             // 用户放弃了选目录: 不必再报一次
             needSaveDir && !picked -> Unit
-            else -> Toasters.get().toast(getString(Res.string.unsupport_archivefile_entry))
+            else -> Toasters.get().toast(getAppResourceString(Res.string.unsupport_archivefile_entry))
         }
     }
 
@@ -616,7 +616,7 @@ class RemoteBookViewModelShared(
     /** 压缩包读不出条目 (打不开/容器不支持): 只提示, 不导航 —— 没有可读的目录可进。 */
     private suspend fun reportUnreadableArchive() {
         withContext(mainDispatcher) {
-            Toasters.get().toast(getString(Res.string.unsupport_archivefile_entry))
+            Toasters.get().toast(getAppResourceString(Res.string.unsupport_archivefile_entry))
         }
     }
 

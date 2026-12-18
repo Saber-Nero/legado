@@ -119,7 +119,7 @@ export interface LegadoNativeBridge {
    *
    * @param versionName 应用版本名, 如 '3.26.092614'
    */
-  registerAppVersion(versionName: string): void;
+  registerAppVersion(versionName: string, debugTrace?: boolean): void;
 
   // ===== 宿主层异常落盘 (ArkTS → Kotlin 同步推送, 同 FileDir 模式) =====
   /**
@@ -637,6 +637,8 @@ export interface LegadoNativeBridge {
    * @param event 事件 JSON, 如 `{ action: 'openLink', url: '<链接>' }`
    */
   markdownEvent(event: string): void;
+  registerMainUiCallback(callback: (json: string) => void): void;
+  mainUiEvent(event: string): void;
 
   /**
    * 构建 Markdown 查看器完整 HTML (ArkTS → Kotlin 同步调用)。

@@ -44,6 +44,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,7 +58,8 @@ import legado.ui.generated.resources.error_get_book_info
 import legado.ui.generated.resources.error_get_chapter_list
 import legado.ui.generated.resources.error_no_source
 import legado.ui.generated.resources.lasted_show
-import org.jetbrains.compose.resources.getString
+import org.jetbrains.compose.resources.StringResource
+import io.legado.app.ui.compose.platform.getAppResourceString
 
 /**
  * 书籍详情页 shared ScreenModel: 托管 [BookInfoUiState]。
@@ -381,7 +383,7 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
                 // 会二次抛取消并落到这里, 补查协程状态避免把同一次取消记成第二条错误日志
                 currentCoroutineContext().ensureActive()
                 AppLog.put("获取书籍信息失败\n${e.message}", e)
-                Toasters.get().toast(getString(Res.string.error_get_book_info))
+                Toasters.get().toast(bookInfoString(Res.string.error_get_book_info))
                 emptyList()
             }
             // 对照 app 端 showBook + upLoading(false, chapterList)
@@ -410,7 +412,13 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
 
     /** 最新章节文案按 book 现值构造 (对照 Activity showBook/upLoading 每次读 curBook.latestChapterTitle)。 */
     suspend fun lastedTitleOf(book: Book): String =
-        getString(Res.string.lasted_show, book.latestChapterTitle ?: "")
+        bookInfoString(Res.string.lasted_show, book.latestChapterTitle.orEmpty())
+
+    // 鸿蒙 Compose 通过 ArkTS 读取系统资源环境，必须在主线程调用。
+    private suspend fun bookInfoString(resource: StringResource, vararg args: Any): String =
+        withContext(Dispatchers.Main.immediate) {
+            if (args.isEmpty()) getAppResourceString(resource) else getAppResourceString(resource, *args)
+        }
 
     /**
      * 字数文案 (对照 Activity upKinds 字数段): book.wordCount + 本地书文件大小, 逗号拼接。
@@ -489,7 +497,7 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
             }
         }
         val source = bookSource ?: let {
-            Toasters.get().toast(getString(Res.string.error_no_source))
+            Toasters.get().toast(bookInfoString(Res.string.error_no_source))
             return emptyList()
         }
         return try {
@@ -521,7 +529,7 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
             // 类型判断拦不住, 补查协程状态: 已取消按取消路径抛出, 不记"获取书籍信息失败"假错误
             currentCoroutineContext().ensureActive()
             AppLog.put("获取书籍信息失败\n${e.message}", e)
-            Toasters.get().toast(getString(Res.string.error_get_book_info))
+            Toasters.get().toast(bookInfoString(Res.string.error_get_book_info))
             emptyList()
         }
     }
@@ -546,7 +554,7 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
         runPreUpdateJs: Boolean,
     ): List<BookChapter> {
         if (!book.isLocal && bookSource == null) {
-            Toasters.get().toast(getString(Res.string.error_no_source))
+            Toasters.get().toast(bookInfoString(Res.string.error_no_source))
             return emptyList()
         }
         return try {
@@ -554,7 +562,7 @@ class BookInfoScreenModel(initialBook: Book? = null) : ScreenModel {
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
-            Toasters.get().toast(getString(Res.string.error_get_chapter_list))
+            Toasters.get().toast(bookInfoString(Res.string.error_get_chapter_list))
             emptyList()
         }
     }

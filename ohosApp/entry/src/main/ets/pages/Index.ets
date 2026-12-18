@@ -1,3 +1,4 @@
+import { NativeTabs, NativeGroups, NativeShelf, receiveMainUi } from './NativeMain';
 import { ArkUIViewController, Compose } from '@cpf-kmp-cmp/compose';
 // 视频画面 surface 的 Compose interop builder 注册 API (ArkUIView2 混排 ArkTS XComponent)。
 // 包根 Index.d.ets 未 re-export 该函数, 只能从子模块直接导入。
@@ -343,7 +344,12 @@ struct Index {
       initWebViewBridge((ids: number[]): void => {
         this.backgroundWebIds = ids;
       });
-      // Markdown 查看器桥注入 (K/N MarkdownContent 的 tsfn 渲染请求 + 链接回送事件)。
+      // 在 Compose 首帧之前注册主界面组件及状态通道。
+      registerComposeInteropBuilder('legadoTabs', NativeTabs);
+      registerComposeInteropBuilder('legadoGroups', NativeGroups);
+      registerComposeInteropBuilder('legadoShelf', NativeShelf);
+      legado.registerMainUiCallback((value: string) => receiveMainUi(value, this.getUIContext()));
+
       // 独立 try: 失败不应阻断 Compose 控制器创建 (仅 Markdown 内容不渲染)。
       try {
         initMarkdownBridge(markdownWebController, (eventJson: string): void => {
@@ -417,7 +423,7 @@ struct Index {
         Compose({
           controller: this.controller,
           libraryName: 'legado_napi',
-          onBackPressed: (): boolean => this.controller!.onBackPress()
+          onBackPressed: (): boolean => this.onBackPress()
         })
       } else {
         Text(this.errorMessage)
@@ -445,7 +451,10 @@ struct Index {
     this.controller?.onPageShow();
   }
 
-  onBackPressed(): boolean {
-    return this.controller ? this.controller.onBackPress() : false;
+  // @Entry 页面使用 onBackPress；UIAbility.onBackPressed 只能决定退后台或销毁。
+  onBackPress(): boolean {
+    if (!this.controller) return false;
+    legado.mainUiEvent('back');
+    return true;
   }
 }

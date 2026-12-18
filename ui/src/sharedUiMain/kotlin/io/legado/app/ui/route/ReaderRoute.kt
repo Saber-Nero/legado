@@ -1,5 +1,6 @@
 package io.legado.app.ui.route
 
+import io.legado.app.constant.DebugTrace
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -186,7 +187,7 @@ fun ReaderRoute(
 
     val screenModel = screenModelStore.getOrCreateTyped(entry) {
         // 电量/搜索入口由 acceptBinding 随宿主绑定注入, 模型构造期不需要 (也不再保留副本)
-        ReaderScreenModel()
+        ReaderScreenModel(waitForViewport = true)
     }
 
     // 菜单控制器: **纯构造** (工厂只建对象, 不起订阅); UI 记着它并直接渲染
@@ -287,20 +288,15 @@ fun ReaderRoute(
                 textArea, density, readBookConfig, screenModel.viewModel.pageAnim
             )
         )
+        screenModel.onViewportReady()
     }
     // endregion
-
-    // 目标与定位一起交模型: 换内容/同内容新定位/同内容无定位由模型按冻结内容键分类,
-    // 定位统一在目标目录提交后才施加 (未就绪时只暂存最新一次)。
-    // textAreaSize 首次可用后才交: 首排必用实测视口 (杜绝默认视口先排版再整章重排);
-    // 门槛按可用性做 key, 窗口 resize 只改尺寸本身, 不重发目标/定位。
+    // 书籍与目录 IO 可与首帧测量重叠。模型只在接纳书籍和启动排版前等待实测视口。
     val contentKey = route.book.contentKey
-    val textAreaReady = textAreaSize != null
     LaunchedEffect(
         contentKey, route.chapterIndex, route.chapterPos,
-        route.tocChapterIndex, route.tocChapterPos, textAreaReady,
+        route.tocChapterIndex, route.tocChapterPos,
     ) {
-        if (!textAreaReady) return@LaunchedEffect
         screenModel.acceptRouteContent(
             book = book,
             key = contentKey,
@@ -632,7 +628,10 @@ fun ReaderRoute(
             }
         },
         focusRequester = keyFocusRequester,
-        onTextAreaMeasured = { textAreaSize = it },
+        onTextAreaMeasured = {
+            if (textAreaSize != it) DebugTrace.event("READ") { "viewport width=${it.width} height=${it.height}" }
+            textAreaSize = it
+        },
     )
 
     // 批注气泡 (轻点命中批注区域弹出; 长按菜单创建后也自动弹出; 编辑/换色/换样式/删除直接落 DAO, 回显经 flow 自动刷新)
@@ -1112,6 +1111,7 @@ fun ReaderRoute(
                 actions = object : AutoReadActions {
                     // 目录按钮 → TocDialog (对照原版 callBack.openChapterList); 面板由驻留层自动离场
                     override fun openChapterList() {
+                        DebugTrace.event("ACTION") { "toc_open chapter=${screenModel.viewModel.durChapterIndex.value + 1}" }
                         screenModel.postDialogEvent(ReaderDialogEvent.Toc)
                     }
 
@@ -1147,8 +1147,15 @@ fun ReaderRoute(
         is ReaderDialogEvent.Toc -> {
             val book = screenModel.currentBook
             if (book != null) {
+                // Book 的进度可能尚未落库，目录高亮、定位和底栏均取阅读器的实时位置。
+                val index by screenModel.viewModel.durChapterIndex.collectAsState()
+                val chapters by screenModel.viewModel.chapterList.collectAsState()
+                val title = chapters.getOrNull(index)?.title ?: book.durChapterTitle
+                val tocBook = remember(book.bookUrl, index, title, book.totalChapterNum) {
+                    book.copy(durChapterIndex = index, durChapterTitle = title)
+                }
                 TocDialogHost(
-                    book = book,
+                    book = tocBook,
                     navigator = navigator,
                     onOpenChapter = { _, index, pos, _ ->
                         closeDialog()

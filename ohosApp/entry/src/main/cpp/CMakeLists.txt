@@ -1,5 +1,5 @@
 # HarmonyOS entry NAPI bridge for Legado + CPF-KMP-CMP fusion renderer.
-cmake_minimum_required(VERSION 3.5.0)
+cmake_minimum_required(VERSION 3.14)
 project(legado_napi)
 
 set(NATIVERENDER_ROOT_PATH ${OHOS_SDK_NATIVE})
@@ -37,7 +37,20 @@ set(LEGADO_QUICKJS_NG_SRC
     ${LEGADO_QUICKJS_NG_DIR}/libunicode.c
 )
 
+# CPF sqlite-framework 只提供 CInterop。和 QuickJS 一样，由宿主提供原生实现。
+include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+FetchContent_Declare(legado_sqlite
+    URL https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+    URL_HASH SHA3_256=d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214
+    TLS_VERIFY ON
+)
+FetchContent_MakeAvailable(legado_sqlite)
+
 add_library(legado_napi SHARED
+    ${legado_sqlite_SOURCE_DIR}/sqlite3.c
     legado_napi.cpp
     ${LEGADO_QUICKJS_NG_SRC}
 )

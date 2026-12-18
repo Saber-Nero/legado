@@ -612,7 +612,7 @@ export default class EntryAbility extends UIAbility {
     // getBundleInfoForSelfSync 取自身 BundleInfo, versionName 即 app.json5 的 versionName 字段。
     try {
       const bundleInfo = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
-      legado.registerAppVersion(bundleInfo.versionName);
+      legado.registerAppVersion(bundleInfo.versionName, bundleInfo.name === 'shutiao.reader.debug');
       console.info('[Legado] app version injected: ' + bundleInfo.versionName);
     } catch (e) {
       console.error('[Legado] registerAppVersion failed: ' + JSON.stringify(e));

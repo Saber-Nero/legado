@@ -1,5 +1,6 @@
 package io.legado.app.ui.route
 
+import io.legado.app.constant.DebugTrace
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -1099,6 +1100,7 @@ private fun BookshelfTabContent(
         // sharedToken: 被点封面自签的页转场配对 token。只有目标页上有封面端点时才交出去
         // (阅读/漫画/视频页没有封面端点, 交出去只会让出发端白等); 音频页封面就是端点, 照传
         onBookClick = { book, sharedToken ->
+            DebugTrace.event("ACTION") { "shelf_open chapter=${book.durChapterIndex + 1}" }
             val route = book.copy().toReadRoute()
             navigator.push(route, sharedToken = sharedToken.takeIf { route is AppRoute.AudioPlay })
         },

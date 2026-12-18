@@ -307,6 +307,7 @@ data class BookSourceListCallbacks(
     val onAddBookSource: () -> Unit = {},
     val onImportLocal: () -> Unit = {},
     val onImportOnline: () -> Unit = {},
+    val onScanSource: (() -> Unit)? = null,
     val onGroupManage: () -> Unit = {},
     val onHelp: () -> Unit = {},
     val onSelectActions: () -> List<SelectAction> = { emptyList() },
@@ -392,6 +393,9 @@ private fun BookSourceActions(state: BookSourceListState, callbacks: BookSourceL
         MenuItem(strAddBookSource) { dismiss(); callbacks.onAddBookSource() }
         MenuItem(strImportLocal) { dismiss(); callbacks.onImportLocal() }
         MenuItem(strImportOnline) { dismiss(); callbacks.onImportOnline() }
+        callbacks.onScanSource?.let { scan ->
+            MenuItem("二维码导入") { dismiss(); scan() }
+        }
         CheckDropdownItem(
             text = strGroupSourcesByDomain,
             checked = state.groupSourcesByDomain,

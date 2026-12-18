@@ -1,5 +1,6 @@
 package io.legado.app.help.service
 
+import io.legado.app.constant.DebugTrace
 import io.legado.app.constant.EventBus
 import io.legado.app.constant.IntentAction
 import io.legado.app.constant.NotificationId
@@ -89,6 +90,7 @@ internal object OhosWebServiceNotifications {
      * 回调: 回调只回传部分原因, 且回调到达时只管业务自身的状态, 不停服务。
      */
     fun refresh() = synchronized(lock) {
+        DebugTrace.event("SERVICE") { "web_notification running=${WebServerManager.isRun}" }
         if (!WebServerManager.isRun) {
             OhosNativeBridge.cancelNotification(
                 NotificationId.WebService,

@@ -429,7 +429,7 @@ private fun HomeTabPage(
             columns = rememberResponsiveColumns(2),
             state = gridState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = DesignTokens.spacingDefault),
+            contentPadding = PaddingValues(bottom = DesignTokens.spacingDefault + io.legado.app.ui.main.LocalFloatingBarInset.current),
         ) {
             sections.forEach { section ->
                 if (section.style == HomeSection.STYLE_INFINITE_GRID) {

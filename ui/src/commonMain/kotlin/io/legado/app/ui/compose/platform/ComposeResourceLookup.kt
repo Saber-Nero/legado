@@ -1,12 +1,14 @@
 package io.legado.app.ui.compose.platform
 
 import io.legado.app.help.i18n.registerAppStringProvider
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.allDrawableResources
 import legado.ui.generated.resources.allStringArrayResources
 import legado.ui.generated.resources.allStringResources
 import org.jetbrains.compose.resources.DrawableResource
+import org.jetbrains.compose.resources.ResourceEnvironment
 import org.jetbrains.compose.resources.StringArrayResource
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
@@ -40,10 +42,27 @@ fun registerComposeStringProviders() {
     registerSyncStringProvider { key, formatArgs ->
         val resource = findStringResource(key) ?: return@registerSyncStringProvider key
         runBlocking {
-            if (formatArgs.isEmpty()) getString(resource)
-            else getString(resource, *formatArgs.map { it.toString() }.toTypedArray())
+            getAppResourceString(resource, *formatArgs.map { it.toString() }.toTypedArray())
         }
     }
     registerAppStringProvider { key, args -> syncGetString(key.name, *args) }
 }
 
+
+// 鸿蒙的默认环境查询通过 N-API 读取系统主题，只允许在 ArkUI 线程执行。
+// 后台同步取串可能持有业务锁，不能阻塞等待主线程。其他平台继续动态查询。
+private val stringEnvironment = MutableStateFlow<ResourceEnvironment?>(null)
+
+internal fun updateStringEnvironment(environment: ResourceEnvironment) {
+    stringEnvironment.value = environment
+}
+
+internal suspend fun getAppResourceString(resource: StringResource, vararg args: Any): String {
+    val environment = stringEnvironment.value
+    return when {
+        environment == null && args.isEmpty() -> getString(resource)
+        environment == null -> getString(resource, *args)
+        args.isEmpty() -> getString(environment, resource)
+        else -> getString(environment, resource, *args)
+    }
+}

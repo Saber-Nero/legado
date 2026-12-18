@@ -351,7 +351,8 @@ object ParagraphLayoutEngine {
         // 阶段 0：相邻标点挤压。必须在 breakLines 之前完成 —— clreq 6.1.1：挤压会影响换行位置，
         // 先挤进才能少退字；放到断行之后就只剩负字距硬塞（迁移前的错路）。
         val cnWidth = cnCharWidth(measurer)
-        val squeezed = PunctuationTrimmer.trimAdjacent(words, split.widths, cnWidth)
+        val trimOpening = measurer.trimOpeningPunctuation
+        val squeezed = PunctuationTrimmer.trimAdjacent(words, split.widths, cnWidth, trimOpening)
         // clreq 6.3.3：汉字与西文字母 / 数字之间注入 1/4 汉字宽基础间距。同样改变行宽，
         // 故与挤压并列在断行之前定稿。
         val widths = JustifySpacing.insertHanWestSpacing(words, squeezed.widths, cnWidth)
@@ -382,7 +383,7 @@ object ParagraphLayoutEngine {
             // 阶段 2：行尾结束标点裁右半（GB/T 15834「应」）、行首开始夹注裁左半（clreq「可以」）。
             // 在扣缩进之前做：首行行首是缩进字 `　`，不是开始夹注，不会误裁；
             // 缩进后紧跟的开始夹注已由阶段 0 的 U+3000 触发位处理。
-            PunctuationTrimmer.trimLineEdges(lineWords, lineWidths, lineOffsets, cnWidth)?.let { edge ->
+            PunctuationTrimmer.trimLineEdges(lineWords, lineWidths, lineOffsets, cnWidth, trimOpening)?.let { edge ->
                 lineWidths = edge.widths
                 lineOffsets = edge.drawOffsets
             }

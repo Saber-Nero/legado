@@ -22,6 +22,9 @@ interface TextMeasurer {
     /** letterSpacing*textSize（px），断行宽度余量用。 */
     val letterSpacingPx: Float
 
+    /** 开始夹注标点的字形是否能安全裁掉左侧半字宽。 */
+    val trimOpeningPunctuation: Boolean get() = true
+
     /**
      * ICU（UAX#14）行断点：返回 [text] 上允许断行的 UTF-16 下标升序数组（含 0 与 `text.length`）。
      * 平台无 ICU 断点能力时返回 null，调用方退化为按字素簇累加宽度断行。
@@ -361,6 +364,7 @@ private class CachedTextMeasurer(
     // 度量器一生绑定一份不可变字形参数，取一次即可（安卓 fontMetrics 每次访问都是 JNI + 新对象）
     override val textSizePx = delegate.textSizePx
     override val letterSpacingPx = delegate.letterSpacingPx
+    override val trimOpeningPunctuation = delegate.trimOpeningPunctuation
     override val descent = delegate.descent
     override val ascent = delegate.ascent
     override val leading = delegate.leading
