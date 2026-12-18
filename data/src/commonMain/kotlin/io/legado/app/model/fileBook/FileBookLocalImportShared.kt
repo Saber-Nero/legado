@@ -7,7 +7,6 @@ import kotlinx.coroutines.runBlocking
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.BookType
-import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.exception.EmptyFileException
 import io.legado.app.exception.NoStackTraceException
@@ -17,6 +16,7 @@ import io.legado.app.help.book.isVideo
 import io.legado.app.help.i18n.AppStringKey
 import io.legado.app.help.i18n.appString
 import io.legado.app.utils.systemCurrentTimeMillis
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.AlphanumComparator
 import io.legado.app.utils.File
 
@@ -51,7 +51,8 @@ enum class LocalMediaDirType {
  *   桌面 java.io.File / native kotlin.io.File) 取值不同, 由调用方取好传入。
  *
  * 写盘只经注入的 [accessor] (saveBookFile / importFromArchive), 共享层不直接碰文件: iOS/鸿蒙的
- * 授权装饰器包住整个 [importLocalFile] 调用, 探测与解包都发生在租约有效期内。
+ * 授权在 accessor 的叶子 I/O 原语内逐步取用/协调 (不再由外层整个包裹 [importLocalFile] 调用,
+ * 避免与落盘/新书读取的协调嵌套)。
  */
 object FileBookLocalImportShared {
 
@@ -83,16 +84,19 @@ object FileBookLocalImportShared {
             author = "",
             originName = name,
             latestChapterTime = systemCurrentTimeMillis(),
-            order = AppDbProviders.get().bookDao.minOrder() - 1,
             origin = dirRef,
             type = type,
         )
-        // 漫画目录没有侧车封面: 排序第一张图当显示封面 (正文里仍是第一页)
+        // 封面按目录引用派生到固定缓存路径: 先写封面再拒绝会覆盖书架里那本书的封面
+        // 或留下无记录引用的封面文件
+        FileBookRemoteImportShared.requireNoDuplicateShelfBook(book)
         if (dirType == LocalMediaDirType.comic) {
-            // 首图封面按目录引用派生到固定缓存路径: 先写封面再拒绝会覆盖书架里那本书的封面
-            // 或留下无记录引用的封面文件
-            FileBookRemoteImportShared.requireNoDuplicateShelfBook(book)
+            // 漫画目录没有侧车封面: 排序第一张图当显示封面 (正文里仍是第一页)
             writeFirstPageCover(book, accessor)
+        } else {
+            MediaDirFileBook.firstImportMediaRef(book)?.let {
+                FileBookRemoteImportShared.upMediaDirCover(book, it)
+            }
         }
         return FileBookRemoteImportShared.importBook(book)
     }
@@ -106,7 +110,7 @@ object FileBookLocalImportShared {
             try {
                 BitmapProviders.get().decodeStreamAndCompressToJpeg(input, File(coverPath), 90)
             } finally {
-                runCatching { input.close() }
+                ignoreError { input.close() }
             }
         }.getOrDefault(false)
         if (written) book.coverUrl = coverPath
@@ -222,7 +226,6 @@ object FileBookLocalImportShared {
             author = author,
             originName = fileName,
             latestChapterTime = lastModified,
-            order = AppDbProviders.get().bookDao.minOrder() - 1,
             origin = storedRef,
             type = type
         )

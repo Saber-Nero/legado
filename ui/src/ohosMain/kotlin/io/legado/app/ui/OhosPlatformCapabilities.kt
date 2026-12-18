@@ -72,6 +72,7 @@ import io.legado.app.ui.widget.dialog.WaitDialogHandle
 import io.legado.app.utils.File
 import io.legado.app.utils.KS_JSON
 import io.legado.app.utils.ScreenInfoProviders
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.systemCurrentTimeMillis
 import io.legado.app.utils.toExportJsonText
 import io.legado.app.web.WebServerManager
@@ -240,6 +241,13 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     /** 引擎保存后重载正在播放的朗读 (与 iOS 同语义, 对照 ReadAloudConfigDialog 保存后的重建)。 */
     override fun onHttpTtsEdited(engine: HttpTTS) {
         if (OhosReadAloudHost.isRun && defaultTtsEngineConfig() == engine.id.toString()) {
+            // 正在播放则重载；暂停时记录重建位置，继续朗读才启用新配置。
+            OhosReadAloudHost.play(play = !OhosReadAloudHost.isPause)
+        }
+    }
+
+    override fun onTtsEngineChanged() {
+        if (OhosReadAloudHost.isRun) {
             // 正在播放则重载；暂停时记录重建位置，继续朗读才启用新配置。
             OhosReadAloudHost.play(play = !OhosReadAloudHost.isPause)
         }
@@ -913,9 +921,7 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
             AppLog.put(message, e)
             Toasters.get().toast(message)
         } finally {
-            if (!channelClosed) {
-                runCatching { dir.deleteRecursively() }
-            }
+            if (!channelClosed) ignoreError { dir.deleteRecursively() }
         }
     }
 

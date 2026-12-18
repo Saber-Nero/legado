@@ -77,19 +77,24 @@ object FileBook : BaseFileBook {
 
     // 注: Kotlin/Native 要求 override 与父声明的 @Throws 过滤器一致,
     // BaseFileBook.getChapterList 无 @Throws, 故此处不能单独标注 (仍会抛 TocEmptyException)。
-    override fun getChapterList(book: Book): ArrayList<BookChapter> {
+    override fun getChapterList(book: Book): ArrayList<BookChapter> = getChapterList(book, null)
+
+    override fun getChapterList(book: Book, charset: String?): ArrayList<BookChapter> {
         // 音视频书的一集就是它自己的文件: 没有可解析的文本/压缩包结构, 不得交文件解析器
         // (目录书按目录引用列举章节, 不落单文件特例)
         val chapters = if (book.isLocal && (book.isVideo || book.isAudio) && !book.isMediaDir()) {
             arrayListOf(BookChapter(url = book.bookUrl, title = book.name, bookUrl = book.bookUrl))
         } else {
-            book.getHandler().getChapterList(book)
+            book.getHandler().getChapterList(book, charset)
         }
         if (chapters.isEmpty()) {
             throw TocEmptyException(appString(AppStringKey.chapter_list_empty))
         }
         // 去重按 url 判身份 (BookChapter 已改结构相等, LinkedHashSet 会漏折叠同 url 的重复章节)
         val list = ArrayList(chapters.distinctBy { it.url })
+        if (book.readConfig?.reverseToc == true) {
+            list.reverse()
+        }
         val replaceRules = ContentProcessorProviders.get().getTitleReplaceRules(book)
         val useReplaceRule = book.getUseReplaceRule()
         list.forEachIndexed { index, bookChapter ->

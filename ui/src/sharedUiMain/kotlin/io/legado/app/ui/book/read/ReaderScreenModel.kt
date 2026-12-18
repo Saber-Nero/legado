@@ -15,16 +15,15 @@ import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.Bookmark
 import io.legado.app.exception.NoStackTraceException
-import io.legado.app.help.book.BookChapterLoader
 import io.legado.app.help.book.BookHelpShared
 import io.legado.app.help.book.BookImageStorageProviders
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.book.ContentProcessorProviders
-import io.legado.app.help.book.changeSourceTo
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.i18n.AppStringKey
 import io.legado.app.help.i18n.appString
+import io.legado.app.help.source.SourceHelp
 import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
@@ -38,9 +37,11 @@ import io.legado.app.model.ReadBookShared
 import io.legado.app.model.ReadTimeRecorder
 import io.legado.app.model.analyzeRule.AnalyzeRuleFactories
 import io.legado.app.model.chapter.ChapterProgressStore
-import io.legado.app.model.chapter.ChapterPositionAt
-import io.legado.app.model.chapter.SelectionCommitResult
+import io.legado.app.model.session.sessionCopy
+import io.legado.app.model.session.BookSession
+import io.legado.app.model.session.BookSessionStore
 import io.legado.app.model.webBook.WebBook
+import io.legado.app.ui.book.changesource.onBookSourceChangeCommitted
 import io.legado.app.ui.book.read.ReaderPlatformProviders.getOrNull
 import io.legado.app.ui.book.read.ReaderPlatformProviders.register
 import io.legado.app.ui.book.read.page.PageSelPos
@@ -53,21 +54,25 @@ import io.legado.app.ui.root.AppNavigator
 import io.legado.app.ui.root.AppNavigatorProviders
 import io.legado.app.ui.root.AppRoute
 import io.legado.app.ui.root.BookContentKey
+import io.legado.app.ui.root.BookRef
+import io.legado.app.ui.root.ChapterSelection
 import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.root.RouteResults
 import io.legado.app.ui.root.ScreenModel
+import io.legado.app.ui.root.asBook
+import io.legado.app.ui.root.contentKey
 import io.legado.app.ui.root.screenModelScope
+import io.legado.app.ui.root.toRouteRef
 import io.legado.app.utils.formatTimeOfDay
 import io.legado.app.utils.isAbsUrl
+import io.legado.app.utils.isSecurityException
 import io.legado.app.utils.isTrue
 import io.legado.app.utils.mapParallelSafe
 import io.legado.app.utils.stackTraceStr
 import io.legado.app.utils.systemCurrentTimeMillis
-import io.legado.app.utils.systemNanoTime
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -77,9 +82,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onEmpty
 import kotlinx.coroutines.flow.onStart
@@ -90,6 +93,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
+import okio.FileNotFoundException
 
 /**
  * 阅读页自动翻页活动状态（由各平台自动翻页控制器/Provider 置位，统一聚合入阅读页窗口常亮策略）。
@@ -429,6 +433,7 @@ class ReaderScreenModel(
                 // 空初值 = 尚无请求; 有请求才进入装载链
                 if (request == null) return@collectLatest
                 runContentRequest(request)
+                contentRequests.compareAndSet(request, null)
             }
         }
     }
@@ -451,27 +456,32 @@ class ReaderScreenModel(
                 success?.invoke()
             }
 
-            override fun onBookChanged(book: Book) = ReadBookEvents.postMenuRefresh()
+            override fun onBookChanged(book: Book) {
+                val key = BookContentKey(book.bookUrl, book.origin)
+                if (acceptedContentKey != key) {
+                    acceptedContentKey = key
+                    progressUploadedIdentity = null
+                    pendingLocate = null
+                }
+                ReadBookEvents.postMenuRefresh()
+            }
 
             override fun onChapterChanged(index: Int) {
                 ReadBookEvents.postSeekBarChange()
+                ReadBookEvents.postPageChanged()
                 ReadBookEvents.postMenuRefresh()
             }
 
-            override fun onPageChanged() = ReadBookEvents.postSeekBarChange()
-
-            override fun onChapterListChanged(chapterList: List<BookChapter>) {
-                ReadBookEvents.postMenuRefresh()
-                // 目录提交在 owner 门禁内完成, 回调不能在门禁锁内直接 openChapter;
-                // 消费放到 Main, 与用户选章同串行域; 只认回调携带的当前已发布列表。
-                scope.launch(mainDispatcher) {
-                    if (chapterList !== readBook.chapterList.value) return@launch
-                    applyPendingLocate()
-                }
+            override fun onPageChanged() {
+                ReadBookEvents.postSeekBarChange()
+                ReadBookEvents.postPageChanged()
             }
+
+            override fun onChapterListChanged(chapterList: List<BookChapter>) = ReadBookEvents.postMenuRefresh()
 
             override fun onBookContentChanged() {
                 ReadBookEvents.postSeekBarChange()
+                ReadBookEvents.postPageChanged()
                 ReadBookEvents.postMenuRefresh()
             }
         }
@@ -568,29 +578,37 @@ class ReaderScreenModel(
      * 正文不含章节标题, 标题由标题栏展示)。内容编辑对话框与桌面端文字选择对话框共用,
      * 替代误用当前页文本 (curTextPage) 作为整章正文的问题。
      *
-     * @param reset true 时先删缓存并重新拉取 (在线书走 WebBook.getContentAwait), 再读取处理
-     *   (对照原版 menu_reset 语义: delContent + 重拉 + 读新缓存)。
+     * @param reset true 时在线正式书经 [BookHelpShared.getContentAwait] 在书址锁内核验后删旧缓存并重拉,
+     *   本地书清缓存后重读原文件; 缺源时不删已保存内容。
      */
     suspend fun loadChapterFullText(reset: Boolean = false): String? {
         val book = viewModel.book.value ?: return null
         val chapter = currentChapter ?: return null
-        // 缓存删除/读取 + ContentProcessor 处理均含同步文件 IO, 必须切 IO 线程
-        // (对照原版 ContentEditViewModel.initContent 在 Coroutine.async(IO) 中执行)
-        return withContext(IoDispatcher) {
-            if (reset) {
-                BookStorageProviders.get().delContent(book, chapter)
-                if (!book.isLocal) {
-                    val source = viewModel.bookSource.value
-                    if (source != null) {
-                        WebBook.getContentAwait(source, book, chapter)
-                    }
-                }
-            }
-            val raw = BookHelpShared.getContent(book, chapter) ?: return@withContext null
-            ContentProcessorProviders.get()
-                .getContent(book, chapter, raw, includeTitle = false, useReplace = true)
-                .toString()
+        return loadChapterFullText(book, chapter, reset)
+    }
+
+    /** 按弹窗打开时固定的书/章加载全文，不回读当前阅读目标。 */
+    suspend fun loadChapterFullText(
+        book: Book,
+        chapter: BookChapter,
+        reset: Boolean = false,
+    ): String? = withContext(IoDispatcher) {
+        val refreshed = if (!reset) {
+            null
+        } else if (book.isLocal) {
+            // 本地书无远端来源：清章节缓存后由 getContent 重读原文件 (EPUB 成功后重写缓存)
+            BookStorageProviders.get().delContent(book, chapter)
+            null
+        } else {
+            val source = SourceHelp.sourceFor(book) ?: error("书源不存在")
+            // 现有书址锁内核验目标章后再删旧缓存并重拉, 已保存内容随 WebBook 成功结果重写
+            BookHelpShared.getContentAwait(source, book, chapter, refresh = true)
         }
+        val raw = refreshed ?: BookHelpShared.getContent(book, chapter)
+            ?: return@withContext null
+        ContentProcessorProviders.get()
+            .getContent(book, chapter, raw, includeTitle = false, useReplace = true)
+            .toString()
     }
 
     /** 书源登录入口是否可见 (对照原版 ReadMenu: menu_login.isVisible = hasLogin) */
@@ -688,28 +706,22 @@ class ReaderScreenModel(
         showActionMenu()
     }
 
-    /** 跨章跳转的等排版任务, 搜索菜单上一个/下一个连点时只保留最后一次 */
-    private var searchJumpJob: Job? = null
-
     /**
      * 全文搜索跳转（对照原版 ReadBookActivity.skipToSearch）：跨章时装载目标章并等排版完成再定位。
      *
-     * 必须走 [ReadBookViewModelShared.loadChapter]：[ReadBookShared.openChapter] 那条链清掉三章
-     * 滑窗后只取正文不排版，curTextChapter 永不回填，阅读页卡"加载中"且 [jumpToPosition] 首行直接返回。
+     * 必须走 [ReadBookViewModelShared.openChapter] 的装载与排版链，正文就绪后再定位。
      */
     fun skipToSearch(searchResult: SearchResult) {
-        viewModel.markUserChapterSelection()
-        if (searchResult.chapterIndex != readBook.durChapterIndexValue) {
-            searchJumpJob?.cancel()
-            searchJumpJob = scope.launch {
-                viewModel.loadChapter(searchResult.chapterIndex, null, false)
-                // 对照原版 skipToSearch: 跳章时 durChapterPos 归零 (原版 openChapter 默认 0)
-                // 排版产物回填滑窗后才有 pages 可定位 (装载失败的占位章同样带本章号, 不会干等)
-                viewModel.curTextChapter.first { it?.chapterIndex == searchResult.chapterIndex }
-                withContext(mainDispatcher) { jumpToPosition(searchResult) }
-            }
-        } else {
+        val index = searchResult.chapterIndex
+        if (index !in 0 until readBook.chapterSize) return
+        if (index == readBook.durChapterIndexValue && readBook.curChapter != null) {
             jumpToPosition(searchResult)
+        } else {
+            viewModel.openChapter(
+                index,
+                success = { jumpToPosition(searchResult) },
+                saveOnAccept = true,
+            )
         }
     }
 
@@ -720,9 +732,9 @@ class ReaderScreenModel(
      */
     private fun jumpToPosition(searchResult: SearchResult) {
         val curTextChapter = viewModel.curTextChapter.value ?: return
-        // 装载失败的章节是占位消息章 (正文里没有命中词, 视口未注入时还可能整页无行),
-        // searchResultPositions 会算出 -1 起的行列索引, 不能拿它去定位选区
-        if (curTextChapter.pages.firstOrNull()?.isMsgPage != false) return
+        if (curTextChapter.chapterIndex != searchResult.chapterIndex ||
+            curTextChapter.pages.firstOrNull()?.isMsgPage != false
+        ) return
         searchMenuState.updateSearchInfo()
         val query = searchContentQuery
         val pos = searchResultPositions(
@@ -731,7 +743,7 @@ class ReaderScreenModel(
             content = curTextChapter.pages.joinToString("") { it.text },
             query = query,
             searchResult = searchResult,
-        )
+        ) ?: return
         // searchResultPositions 的 charIndex 是行内 UTF-16 偏移，不是排版列号。
         // 先得到章内半开区间；程序化选区随后按 TextColumn.charData.length 逐列反算，
         // 与 PageOverlayProjector 的搜索高亮共用同一字符账本。
@@ -789,13 +801,11 @@ class ReaderScreenModel(
     // endregion
 
     /**
-     * 初始化书籍并装载章节（对照 app 端 ReadBookViewModel.initData + applyBookmarkPosition）。
-     * chapterIndex + chapterPos 来自书签跳转入口（对照 app 端 intent extra chapterIndex/chapterPos）。
+     * 初始化书籍并装载章节 (路由唯一入口: 会话装载后引擎纯接纳)。
+     * chapterIndex + chapterPos 来自书签/外部跳转入口 (按序号, 目录提交后解析成章址)。
      *
-     * @param isSearchBook 书来自搜索/发现列表 (路由的 BookRef.Search) → 装载入口做来源对账,
-     *   在架时换成库里那本 (对照 archive upBook)
-     *
-     * 装载 (来源对账 + 详情补全 + 目录) 统一走 [BookChapterLoader.upBook], 与音/视/漫/RSS 同一条链。
+     * 装载 (来源对账 + 详情补全 + 目录) 统一走 `BookSession.ensureLoaded`, 引擎只接纳
+     * 会话给出的工作副本, 与音/视/漫/RSS 共用同一套会话装载。
      * 装载完成后按原版 initBook 语义补两件事：
      * - 云进度同步（仅同书 + 朗读运行中跳过）
      * - 无书源时自动换源（而非静默失败）
@@ -803,130 +813,62 @@ class ReaderScreenModel(
     // region 路由接纳 (ReaderRoute 唯一入口; 定位一律在目录提交后施加)
     /** 最新固定请求的内容身份 (路由冻结键; 直调重载取书址+来源)。 */
     private var acceptedContentKey: BookContentKey? = null
+    val hasAcceptedRouteContent get() = acceptedContentKey != null
 
-    /** 一次固定的内容请求 (最新一个由 [contentRequests] 的 collectLatest 独占处理)。 */
+    /** 新书等待装载时，后到的同书定位只替换待处理目标。 */
     private class ContentRequest(
-        val book: Book,
-        val key: BookContentKey,
-        /** 显式定位章号 (null = 无显式定位, 路由定位留在 [pendingLocateIndex]) */
-        val chapterIndex: Int?,
-        val chapterPos: Int?,
-        val isSearchBook: Boolean,
-        /** 路由冻结键 (null = 非路由入口: 重装后按 [chapterIndex] 定位) */
-        val routeKey: BookContentKey?,
-        /** 目录选章进度提交载荷 (null = 无): 旧内容退休与旧快照落库后提交, 完成后才暂存定位 */
-        val tocCommitIndex: Int?,
-        val tocCommitPos: Int,
-        /** 该载荷对应的目录选章请求代次 (链内核权用; 非 TOC/重试为 null 不核权) */
-        val tocGeneration: Long?,
-    )
+        val ref: BookRef,
+        val chapterIndex: Int? = null,
+        val chapterPos: Int? = null,
+        val fromRoute: Boolean = true,
+    ) {
+        val key = ref.contentKey
+    }
 
-    /** 最新固定的内容请求; 新请求取消并等旧处理真正结束。 */
     private val contentRequests = MutableStateFlow<ContentRequest?>(null)
 
-    /** 本目标最新待定位 (目录未就绪时暂存, 到齐后取最新一次施加)。 */
-    private var pendingLocateIndex: Int? = null
-    private var pendingLocatePos = 0
-    /** 一次解析后冻结的目标 URL; 后续目录变化只按它重定位, 不按 index 改投。 */
-    private var pendingLocateUrl: String? = null
-    /** 建 pending 时的用户选章代次; 用户在消费前接管章节则待定位作废。 */
-    private var pendingLocateSelectionVersion = 0L
-    /** 待定位所属目录选章请求的交接代次 (消费时在 owner 门禁内复核仍是最新)。 */
-    private var pendingLocateGeneration: Long? = null
-    /** 单调不复用: set/clear/换内容都递增, 旧异步请求不得清或发布新 pending。 */
-    private val pendingLocateToken = atomic(0L)
+    private class Locate(
+        val index: Int?,
+        val pos: Int,
+        val selection: ChapterSelection?,
+        val replaceContent: Boolean,
+    )
+    private var pendingLocate: Locate? = null
 
     /**
      * 路由目标 + 定位接纳。
      *
      * 换内容: 冻结内容键、作废旧定位、按本次定位暂存后完整装载 (初始定位同经待定位字段, 装载对账后施加);
      * 同内容无定位: 保持当前阅读; 同内容新定位: 目录已提交则直接跳章, 否则暂存最新一次。
-     * 详情目录选章由本页按实际章节提交，异章不建跳前快照。普通定位沿用原快照逻辑。
+     * 瞬态目录选章从点击 URL 到首次/复用/写库/实际施加均按章址, 已知章址不存在拒绝该次选择。
      */
     suspend fun acceptRouteContent(
-        book: Book,
-        key: BookContentKey,
+        ref: BookRef,
         chapterIndex: Int?,
         chapterPos: Int?,
-        isSearchBook: Boolean,
-        /** 详情页目录章节点击: 进度由本页按实际运行章提交 */
-        tocChapter: Boolean = false,
+        tocSelection: ChapterSelection? = null,
     ) {
-        val tocGeneration = if (tocChapter) systemNanoTime() else null
-        val locateIndex = chapterIndex?.takeIf { it >= 0 }
-        val locatePos = chapterPos ?: 0
-        val replaceTarget = acceptedContentKey != key
-        if (!replaceTarget && locateIndex == null) return
-        readBook.progressGate().withLockBlocking {
+        val key = ref.contentKey
+        val selection = tocSelection?.takeIf { it.bookKey == key && it.chapterUrl.isNotEmpty() }
+        val index = chapterIndex?.takeIf { it >= 0 }
+        val replace = acceptedContentKey != key
+        val ready = isCatalogReadyFor(key)
+        if (!replace && selection == null && index == null && (ready || contentRequests.value != null)) return
+        val locate = readBook.progressState {
             acceptedContentKey = key
-            readBook.tocRequestGeneration = tocGeneration
-            if (tocGeneration == null && locateIndex != null) setPendingLocateLocked(locateIndex, locatePos)
-            else clearPendingLocateLocked()
+            pendingLocate = if (selection != null || index != null) {
+                Locate(
+                    index, selection?.position ?: chapterPos ?: 0, selection,
+                    replace || !ready,
+                )
+            } else null
+            pendingLocate
         }
-        val catalogReady = locateIndex != null && isCatalogReadyFor(key) &&
-            locateIndex in readBook.chapterList.value.indices
-        if (replaceTarget || (tocGeneration != null && !catalogReady)) {
-            initBook(
-                book, chapterIndex = null, isSearchBook = isSearchBook, routeKey = key,
-                tocCommitIndex = locateIndex?.takeIf { tocGeneration != null },
-                tocCommitPos = locatePos, tocGeneration = tocGeneration,
-            )
-            return
+        if (replace || !ready && contentRequests.value == null) {
+            contentRequests.value = ContentRequest(ref)
+        } else if (ready && locate != null) {
+            applyPendingLocate(locate)
         }
-        if (tocGeneration != null && locateIndex != null) {
-            scope.launch {
-                when (val committed = commitRouteSelection(book, key, locateIndex, locatePos, tocGeneration)) {
-                    SelectionCommitResult.Committed -> {
-                        currentCoroutineContext().ensureActive()
-                        applyPendingLocate()
-                    }
-                    is SelectionCommitResult.SameChapter -> {
-                        // 门禁内判真实活动章已是所选: 零写保持阅读位置, 快照按同一锁内
-                        // 捕获的实际章位对齐
-                        book.durChapterIndex = committed.actual.index
-                        book.durChapterPos = committed.actual.pos
-                    }
-                    SelectionCommitResult.Superseded -> {}
-                    is SelectionCommitResult.Failed -> {
-                        AppLog.put("提交选章进度失败\n${committed.error.message}", committed.error)
-                        // 写入失败不改库, 仍按所选章施加定位; 仅仍属本次请求时登记并提示
-                        var stillMine = false
-                        readBook.progressGate().withLockBlocking {
-                            stillMine = readBook.tocRequestGeneration == tocGeneration
-                            if (stillMine) {
-                                setPendingLocateLocked(locateIndex, locatePos, tocGeneration)
-                            }
-                        }
-                        if (stillMine) {
-                            readBook.upMsg("提交选章进度失败: ${committed.error.message}")
-                            applyPendingLocate()
-                        }
-                    }
-                }
-            }
-        } else if (catalogReady) {
-            applyPendingLocate()
-        }
-    }
-
-    private suspend fun commitRouteSelection(
-        book: Book, key: BookContentKey, index: Int, pos: Int, generation: Long,
-    ): SelectionCommitResult = readBook.commitTocSelection(
-        book.bookUrl, index, pos, generation, key,
-        onCommittedLocked = {
-            viewModel.markUserChapterSelection(userAction = false)
-            setPendingLocateLocked(index, pos, generation)
-        },
-    )
-
-    /** 调用方已持进度门禁；目录选章的待定位只在写入成功时登记。 */
-    private fun setPendingLocateLocked(index: Int, pos: Int, generation: Long? = null) {
-        pendingLocateIndex = index
-        pendingLocatePos = pos
-        pendingLocateUrl = null
-        pendingLocateSelectionVersion = viewModel.chapterSelectionVersion
-        pendingLocateGeneration = generation
-        pendingLocateToken.incrementAndGet()
     }
 
     /** 目录已在本目标上提交 (数据归属按冻结内容键 + 当前已装载书址, 不看加载态)。 */
@@ -934,184 +876,78 @@ class ReaderScreenModel(
         readBook.chapterList.value.isNotEmpty() &&
             readBook.bookValue?.let { BookContentKey(it.bookUrl, it.origin) } == key
 
-    private fun clearPendingLocate() =
-        readBook.progressGate().withLockBlocking { clearPendingLocateLocked() }
-
-    /** 只在本目标仍是当前 pending 时消费: token 校验与消费在同一门禁内。 */
-    private fun clearPendingLocateIf(token: Long, selectionVersion: Long) =
-        readBook.progressGate().withLockBlocking {
-            if (pendingLocateToken.value == token &&
-                viewModel.chapterSelectionVersion == selectionVersion
-            ) {
-                consumePendingLocateLocked()
+    /** 首装、复用和页内选章共用。门内按最新目录取真实章址，完成写入才切换正文。 */
+    private suspend fun applyPendingLocate(locate: Locate): Boolean {
+        val selection = locate.selection
+        val located = try {
+            withContext(IoDispatcher) {
+                readBook.progressGate().withLock {
+                    if (pendingLocate !== locate) return@withLock null
+                    val snapshot = BookSessionStore.current(readBook)?.current ?: return@withLock null
+                    if (snapshot.key != acceptedContentKey) return@withLock null
+                    val chapter = if (selection != null) {
+                        if (snapshot.key != selection.bookKey) return@withLock null
+                        snapshot.chapters.firstOrNull { it.url == selection.chapterUrl }
+                    } else locate.index?.let(snapshot.chapters::getOrNull)
+                    if (chapter == null || chapter.url.isEmpty()) return@withLock null
+                    val moved = viewModel.positionChanged(chapter.index, locate.pos)
+                    if (selection != null) {
+                        withContext(NonCancellable) {
+                            ChapterProgressStore.writeSelection(snapshot.book, chapter.url, locate.pos)
+                            readBook.clearActiveChapterLocked()
+                        }
+                    } else if (moved && viewModel.publishedIdentity == snapshot.key) {
+                        readBook.saveCurrentBookProgress()
+                    }
+                    chapter to (moved || locate.replaceContent)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("提交选章进度失败\n${e.message}", e, true)
+            null
+        }
+        if (located == null) {
+            return readBook.progressState {
+                if (pendingLocate !== locate) true else {
+                    pendingLocate = null
+                    false
+                }
             }
         }
-
-    /**
-     * 成功接纳: 清待定位字段但保留最新 token, 本请求的邻章预热仍按同一身份核准;
-     * 真正的新请求/撤销由 [clearPendingLocateLocked] 推进 token。
-     */
-    private fun consumePendingLocateLocked() {
-        pendingLocateIndex = null
-        pendingLocatePos = 0
-        pendingLocateUrl = null
-        pendingLocateSelectionVersion = 0L
-    }
-
-    private fun clearPendingLocateLocked() {
-        pendingLocateGeneration = null
-        consumePendingLocateLocked()
-        // token 单调递增, 不复用: 旧 async accepted 不会误清新 pending。
-        pendingLocateToken.incrementAndGet()
-    }
-
-    private data class PendingLocateTarget(
-        val index: Int,
-        val pos: Int,
-        val url: String,
-        val bookKey: BookContentKey,
-        val selectionVersion: Long,
-        val token: Long,
-        val generation: Long?,
-    )
-
-    /** 在目录 owner 门禁内把 pending index 解析成当前已发布目录里的固定 URL。 */
-    private fun resolvePendingLocate(): PendingLocateTarget? =
-        readBook.progressGate().withLockBlocking {
-            val initialIndex = pendingLocateIndex ?: return@withLockBlocking null
-            if (viewModel.chapterSelectionVersion != pendingLocateSelectionVersion) {
-                clearPendingLocateLocked()
-                return@withLockBlocking null
-            }
-            val key = acceptedContentKey ?: return@withLockBlocking null
-            if (!isCatalogReadyFor(key)) return@withLockBlocking null
-            val chapterList = readBook.chapterList.value
-            if (chapterList.firstOrNull()?.bookUrl != key.bookUrl) return@withLockBlocking null
-            // 已解析过就只认冻结 URL; 找不到即等待/失效, 不得把同一 index 的新 URL 当目标。
-            val actual = if (pendingLocateUrl != null) {
-                chapterList.indexOfFirst {
-                    it.bookUrl == key.bookUrl && it.url == pendingLocateUrl
-                }
-            } else {
-                initialIndex
-            }
-            val chapter = chapterList.getOrNull(actual) ?: return@withLockBlocking null
-            if (chapter.bookUrl != key.bookUrl || chapter.url.isEmpty()) return@withLockBlocking null
-            if (pendingLocateUrl == null) pendingLocateUrl = chapter.url
-            PendingLocateTarget(
-                index = actual,
-                pos = pendingLocatePos,
-                url = pendingLocateUrl ?: chapter.url,
-                bookKey = key,
-                selectionVersion = pendingLocateSelectionVersion,
-                token = pendingLocateToken.value,
-                generation = pendingLocateGeneration,
+        val (chapter, openContent) = located
+        if (openContent) {
+            viewModel.openChapterByUrl(
+                chapterUrl = chapter.url,
+                durChapterPos = locate.pos,
             )
         }
-
-    /**
-     * 目录发布点补施加待定位: 先把 index 冻成当前目录 URL, 再由 VM 在目录就绪后按 URL
-     * 重定位并等待真实正文接纳。返回 true 表示本次 pending 已处理 (已发起装载或已被
-     * 更新请求取代/已接纳), 调用方不得再用同一 pending 按裸 index 装载。
-     */
-    private fun applyPendingLocate(): Boolean {
-        val target = resolvePendingLocate() ?: return false
-        var superseded = false
-        var sameAt: ChapterPositionAt? = null
-        readBook.progressGate().withLockBlocking {
-            if (target.generation != null && readBook.tocRequestGeneration != target.generation) {
-                superseded = true
-                if (pendingLocateToken.value == target.token &&
-                    viewModel.chapterSelectionVersion == target.selectionVersion
-                ) clearPendingLocateLocked()
-            } else if (
-                target.generation != null &&
-                target.index == readBook.durChapterIndexValue &&
-                viewModel.publishedIdentity == target.bookKey &&
-                readBook.activeChapterUrl?.let { url ->
-                    readBook.chapterList.value.firstOrNull { it.url == url }?.index
-                } == target.index &&
-                readBook.curTextChapter.value != null
-            ) {
-                sameAt = ChapterPositionAt(readBook.durChapterIndexValue, readBook.durChapterPosValue)
-                if (pendingLocateToken.value == target.token &&
-                    viewModel.chapterSelectionVersion == target.selectionVersion
-                ) clearPendingLocateLocked()
-            }
-        }
-        if (superseded) return true
-        sameAt?.let { aligned ->
-            readBook.bookValue?.let {
-                it.durChapterIndex = aligned.index
-                it.durChapterPos = aligned.pos
-            }
-            return true
-        }
-        val activeUrl = readBook.activeChapterUrl
-        if (target.generation == null &&
-            viewModel.publishedIdentity == target.bookKey &&
-            (target.index != readBook.durChapterIndexValue ||
-                target.pos != readBook.durChapterPosValue ||
-                (activeUrl != null && activeUrl != target.url))
-        ) {
-            // 与原同书 route 跳章一致: 清 active URL 前先固定旧位置快照, 否则 saveRead 无票可用。
-            saveCurrentBookProgress()
-        }
-        viewModel.openChapterByUrl(
-            chapterUrl = target.url,
-            indexHint = target.index,
-            durChapterPos = target.pos,
-            expectedSelectionVersion = target.selectionVersion,
-            routeTargetValid = {
-                pendingLocateToken.value == target.token &&
-                    (target.generation == null || readBook.tocRequestGeneration == target.generation)
-            },
-            routePendingValid = { pendingLocateIndex != null },
-            onAccepted = {
-                // VM 装载任务在默认调度器上完成; pending 字段归 Main, 清除条件在门禁内复核。
-                scope.launch(mainDispatcher) {
-                    clearPendingLocateIf(target.token, target.selectionVersion)
-                }
-            },
-        )
-        // 登记被拒 (目标已被更新请求取代/已接纳) 也不得回退到旧 index 装载。
+        readBook.progressState { if (pendingLocate === locate) pendingLocate = null }
         return true
     }
-    // endregion
 
-    fun initBook(
-        book: Book,
-        chapterIndex: Int?,
-        chapterPos: Int? = null,
-        isSearchBook: Boolean = false,
-        routeKey: BookContentKey? = null,
-        tocCommitIndex: Int? = null,
-        tocCommitPos: Int = 0,
-        tocGeneration: Long? = null,
-    ) {
-        // 只提交一个固定请求: 处理在可取消任务内按序执行, 组合期调用不在 UI 线程做 DB IO
-        // (对照原版 initData 在 execute 的 IO 协程内)。顺序不变: 装载书籍状态 → 存跳转前
-        // 进度快照 → 装载目标章 → 云进度/自动换源。本地书文件可打开性检查随装载下沉到
-        // [ReadBookViewModelShared.loadChapter] (对照原版 checkLocalBookFileExist 在 execute
-        // 的 IO 协程内、loadContent 之前执行)。后到的请求由 collectLatest 取消并等旧处理真正
-        // 结束, 各提交点 ensureActive 兼兑现 (loadBook 是同步 IO 不响应取消)。
-        // 换书交接: 归属取自旧『已生效身份』; 请求身份为路由冻结键 (无键时按请求书快照)。
-        // 同书同源只换章节属轻量定位, 不清理也不保存。
-        viewModel.beginOpenTrace()
-        contentRequests.value = ContentRequest(
-            book = book,
-            key = routeKey ?: BookContentKey(book.bookUrl, book.origin),
-            chapterIndex = chapterIndex,
-            chapterPos = chapterPos,
-            isSearchBook = isSearchBook,
-            routeKey = routeKey,
-            tocCommitIndex = tocCommitIndex,
-            tocCommitPos = tocCommitPos,
-            tocGeneration = tocGeneration,
-        )
+    /** 仅合并当前对话框改动的阅读配置，临时书保留在本次会话中。 */
+    suspend fun saveReadConfig(book: Book, change: (Book.ReadConfig) -> Unit): Book? {
+        val session = BookSessionStore.current(readBook) ?: return null
+        val key = BookContentKey(book.bookUrl, book.origin)
+        return try {
+            val saved = session.updateMetadata(key) { change(it.config) }
+            saved.takeIf { session === BookSessionStore.current(readBook) && acceptedContentKey == key }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("保存阅读配置失败\n${e.message}", e, true)
+            null
+        }
+    }
+
+    fun initBook(book: Book, chapterIndex: Int?, chapterPos: Int? = null) {
+        contentRequests.value = ContentRequest(book.toRouteRef(), chapterIndex, chapterPos, fromRoute = false)
     }
 
     private suspend fun runContentRequest(request: ContentRequest) {
+        viewModel.beginOpenTrace()
         val requestKey = request.key
         val previousIdentity = viewModel.publishedIdentity
         val isContentSwitch = previousIdentity != requestKey
@@ -1122,131 +958,95 @@ class ReaderScreenModel(
         } else {
             null
         }
-        // 1) 旧书内容子树与旧书任务整体取消, 并等它们真正结束 (在途普通保存在此退休)
+        // 1) 旧书内容子树与旧书任务整体取消, 并等它们真正结束 (换书先保存退役旧引擎)
         viewModel.retireBookContentTasks()?.join()
         readBook.retireBookTasks().join()
         // 2) 最后一次进度快照落库: 很小的不可取消段, 内部切 IO; 网络不进本段
-        if (handoffSnapshot != null && !readBook.isProgressDetached) {
+        if (handoffSnapshot != null) {
             withContext(NonCancellable) {
                 withContext(IoDispatcher) { ChapterProgressStore.save(handoffSnapshot) }
             }
             viewModel.uploadHandoffProgress(handoffSnapshot)
         }
-        val selectionGeneration = request.tocGeneration
-        if (selectionGeneration != null && request.tocCommitIndex != null) {
-            when (val committed = commitRouteSelection(
-                request.book, requestKey, request.tocCommitIndex, request.tocCommitPos, selectionGeneration,
-            )) {
-                SelectionCommitResult.Superseded -> return
-                is SelectionCommitResult.Failed -> {
-                    withContext(mainDispatcher) {
-                        if (request.routeKey != null && acceptedContentKey != request.routeKey) return@withContext
-                        AppLog.put("提交选章进度失败\n${committed.error.message}", committed.error)
-                        readBook.upMsg("提交选章进度失败: ${committed.error.message}")
-                    }
-                }
-                is SelectionCommitResult.SameChapter -> {
-                    // 零写保持位置: 装载仍按已发布章位对齐, 不因目录点击回到章首
-                    request.book.durChapterIndex = committed.actual.index
-                    request.book.durChapterPos = committed.actual.pos
-                }
-                SelectionCommitResult.Committed -> Unit
-            }
-        }
         // 3) Main 卸旧 A (纯内存) — 在任何 B 网络/DB 读取之前
         if (isContentSwitch) {
             withContext(mainDispatcher) {
                 ensureActive()
-                if (request.routeKey != null && acceptedContentKey != request.routeKey) return@withContext
-                readBook.resetContentForSwitch(request.book)
+                if (request.fromRoute && acceptedContentKey != requestKey) return@withContext
+                readBook.resetContentForSwitch(request.ref.asBook().sessionCopy())
                 viewModel.clearPublishedIdentity()
             }
         }
         try {
-            // 4) IO 准备 (含换内容的既有文件缓存动作)
-            var failure: Throwable? = null
             val prepareStart = DebugTrace.start()
-            val prepared = withContext(IoDispatcher) {
-                if (isContentSwitch) readBook.clearTextFileCacheForSwitch()
-                try {
-                    BookChapterLoader.upBook(request.book, isSearchBook = request.isSearchBook)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    ensureActive()
-                    failure = e
-                    AppLog.put("装载书籍失败\n${e.message}", e)
-                    null
-                }
+            // 4) 绑定内容会话 (只登记与建轻量初值, 不同步 IO) 并 ensureLoaded
+            val session = withContext(mainDispatcher) {
+                ensureActive()
+                BookSessionStore.bind(readBook, request.ref)
             }
-            val target = prepared?.book ?: request.book
-            val preparedSource: BookSource?
-            val preparedChapterCount: Int
-            if (prepared != null) {
-                preparedSource = prepared.source
-                preparedChapterCount = prepared.chapterList.size
-            } else {
-                // 正常装载失败走原 B 目录链; 源/章数读取异常沿现有错误渠道 (不伪造缺源/空目录)
-                preparedSource = withContext(IoDispatcher) {
-                    if (target.isLocal) null
-                    else AppDbProviders.get().bookSourceDao.getBookSource(target.origin)
-                }
-                preparedChapterCount = withContext(IoDispatcher) {
-                    AppDbProviders.get().bookChapterDao.getChapterCount(target.bookUrl)
-                }
-            }
-            DebugTrace.elapsed(prepareStart) { "book_prepare chapters=$preparedChapterCount local=${target.isLocal} fallback=${prepared == null}" }
+            // 会话复用公共装载结果: 引擎这里不再查库、不重调 Loader、不消费目录交接槽
+            val loaded = withContext(IoDispatcher) { session.ensureLoaded() }
+            DebugTrace.elapsed(prepareStart) { "book_prepare chapters=${loaded.chapterList.size} local=${loaded.book.isLocal}" }
             firstViewport?.await()
-            // 5) Main 核权后成组接纳 (无 DB/文件 IO), 再走原目录链装载
+            // 5) Main 核权后纯接纳 (工作副本) + 目录选章/定位 + 云同步
             withContext(mainDispatcher) {
                 ensureActive()
-                if (request.routeKey != null && acceptedContentKey != request.routeKey) return@withContext
-                val isSameBook = viewModel.publishedIdentity == requestKey
-                readBook.acceptPreparedBook(
-                    book = target,
-                    source = preparedSource,
-                    chapters = prepared?.chapterList,
-                    chapterCount = preparedChapterCount,
-                    isContentSwitch = isContentSwitch,
-                )
-                // 目录结果已在手时按 URL 消费路由待定位; 没有 pending 才走原裸 index 装载。
-                val pendingApplied = if (request.routeKey != null) {
-                    applyPendingLocate()
-                } else {
-                    false
-                }
-                if (!pendingApplied) {
-                    val locateIndex = request.chapterIndex ?: target.durChapterIndex
-                    val locatePos = request.chapterPos
-                    if (readBook.durChapterIndexValue != locateIndex ||
-                        (locatePos != null && readBook.durChapterPosValue != locatePos)
-                    ) {
+                if (request.fromRoute && acceptedContentKey != requestKey) return@withContext
+                val isSameBook = previousIdentity == requestKey
+                readBook.upMsg(null)
+                viewModel.acceptLoadedSession(session, loaded, isContentSwitch)
+                val locate = readBook.progressState { pendingLocate }
+                if (locate == null || !applyPendingLocate(locate)) {
+                    val index = request.chapterIndex ?: loaded.book.durChapterIndex
+                    if (request.chapterIndex != null && readBook.durChapterIndexValue != index) {
                         readBook.saveCurrentBookProgress()
                     }
                     viewModel.loadChapter(
-                        locateIndex,
-                        chapterPos = locatePos.takeIf { request.chapterIndex != null },
-                        keepScrollOffset = false,
+                        index, request.chapterPos, keepScrollOffset = false,
+                        saveOnAccept = request.chapterIndex != null,
                     )
-                    // 本波装载期间后到的同内容定位: 以最新一次为准补施加
-                    if (request.routeKey != null) applyPendingLocate()
+                    viewModel.syncProgressOnBookOpen(loaded.book, isSameBook)
                 }
-                // 打开书即同步云进度; 非本地书无书源时自动换源
-                viewModel.syncProgressOnBookOpen(target, isSameBook)
-                if (!target.isLocal && readBook.bookSource.value == null) {
-                    autoChangeSource(target.name, target.author)
+                if (!loaded.book.isLocal && loaded.source == null) {
+                    autoChangeSource(loaded.book.name, loaded.book.author)
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            // 准备阶段异常 (源/章数读取等): 沿现有错误渠道报 B 错误
+            // 准备阶段异常 (源/目录读取等): 沿现有错误渠道报 B 错误
             withContext(mainDispatcher) {
                 ensureActive()
-                if (request.routeKey != null && acceptedContentKey != request.routeKey) return@withContext
+                if (request.fromRoute && acceptedContentKey != requestKey) return@withContext
                 readBook.upMsg("装载书籍失败: ${e.message}")
+                val book = request.ref.asBook()
+                if (e is BookSession.MissingSource) {
+                    autoChangeSource(book.name, book.author)
+                } else if (book.isLocal && (e.isSecurityException() || e is FileNotFoundException)) {
+                    viewModel.postPermissionDenial(1, book)
+                }
             }
         }
+    }
+
+    /**
+     * 更新目录（对照阅读菜单“更新目录”）：
+     * - 已接纳且观察者已接上：交原 [ReadBookViewModelShared.updateToc] 走会话刷新目录；
+     * - 首装失败/尚未接上观察：仅刷新会话不会把目录与正文接回引擎，改用当前
+     *   [BookSession.current] 固定书身份后经 [contentRequests] 完整重试一次，保留 [pendingLocate]。
+     */
+    fun updateToc() {
+        // 未绑定内容会话不处理: 没有可刷新的书, 也不能往当前书写失败消息
+        val session = BookSessionStore.current(readBook) ?: return
+        if (viewModel.isSessionObserved(session)) {
+            viewModel.updateToc()
+            return
+        }
+        // 首装失败尚未接观察: 目录刷新不会触发内容接纳, 必须重走完整内容请求并保留选择。
+        val ref = session.current.book.sessionCopy().toRouteRef()
+        readBook.progressState { acceptedContentKey = ref.contentKey }
+        readBook.upMsg(appString(AppStringKey.toc_updateing))
+        contentRequests.value = ContentRequest(ref)
     }
 
     /**
@@ -1263,30 +1063,38 @@ class ReaderScreenModel(
      * @param dirUri 用户选定的目录 ([PlatformCapabilities.findBookFileInDir] 的入参形态)
      */
     fun relocateLocalBook(book: Book, dirUri: String) {
+        // 选目录前先固定本次会话身份: 查文件期间换书/会话迁移不再落到别的书上。
+        val session = BookSessionStore.current(readBook) ?: return
+        val oldKey = session.current.key
         scope.launch {
             val newUrl = PlatformCapabilityProviders.get().findBookFileInDir(dirUri, book.originName)
+            // 身份校验先于任何当前书消息/编辑: 异步旧结果不污染新书。
+            if (session !== BookSessionStore.current(readBook) || session.current.key != oldKey) {
+                return@launch
+            }
             if (newUrl == null) {
                 readBook.upMsg("找不到文件")
                 return@launch
             }
-            val oldUrl = book.bookUrl
-            // 记录已不在书架: 不新建也不改内存书址 (定位动作不产生书籍记录)
-            val exists = runCatching { AppDbProviders.get().bookDao.has(oldUrl) }
-                .onFailure { AppLog.put("重新定位本地书失败\n${it.message}", it) }
-                .getOrNull() ?: return@launch
-            if (!exists) {
-                readBook.upMsg("书籍已不在书架，未更新地址")
-                return@launch
+            // 编辑前不改 acceptedContentKey; 以当前会话书为底只改本地书址。
+            val edited = session.current.book.sessionCopy().apply { bookUrl = newUrl }
+            try {
+                val saved = session.editBook(edited)
+                if (session !== BookSessionStore.current(readBook)) return@launch
+                // 成功清旧消息 (上次打开失败/找不到文件等)，以编辑保存结果作为实际身份。
+                readBook.upMsg(null)
+                val ref = saved.sessionCopy().toRouteRef()
+                // 已观察且改址: 会话状态观察负责切换实际引擎, 不再重复发起装载;
+                // 同址权限恢复保留重载, 未观察到(首装失败等)重走完整内容请求。
+                if (!viewModel.isSessionObserved(session) || ref.contentKey == oldKey) {
+                    readBook.progressState { acceptedContentKey = ref.contentKey }
+                    contentRequests.value = ContentRequest(ref)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("重新定位本地书失败\n${e.message}", e, true)
             }
-            book.bookUrl = newUrl
-            // 主键变了, 按 bookUrl 的 update 会匹配不到旧行, 必须删旧插新
-            runCatching {
-                AppDbProviders.get().bookDao.replace(book.copy(bookUrl = oldUrl), book)
-            }.onFailure {
-                AppLog.put("重新定位本地书失败\n${it.message}", it)
-            }
-            // 书 url 变更后旧目录/缓存全失效: [loadChapterList] 内已清当前章缓存并重载滑窗
-            viewModel.loadChapterList(book)
         }
     }
 
@@ -1298,6 +1106,8 @@ class ReaderScreenModel(
     private fun autoChangeSource(name: String, author: String) {
         // 对照原版 `if (!AppConfig.autoChangeSource) return` (默认 true)
         if (!PreferenceProviders.get().getBoolean(PreferKey.autoChangeSource, true)) return
+        val session = BookSessionStore.current(readBook) ?: return
+        val key = session.state.value.key
         scope.launch {
             // 对照原版 getTextEnabledSources() = appDb.bookSourceDao.allTextEnabledPart
             val sources = AppDbProviders.get().bookSourceDao.allTextEnabledPart()
@@ -1308,8 +1118,10 @@ class ReaderScreenModel(
                     }
                 }
             }.onStart {
-                    // 对照原版 onSourceChanging(R.string.source_auto_changing)
-                    readBook.upMsg("自动换源中…")
+                    // 对照原版 onSourceChanging(R.string.source_auto_changing); 只对发起的当前书显示
+                    if (session === BookSessionStore.current(readBook) && session.current.key == key) {
+                        readBook.upMsg("自动换源中…")
+                    }
                 }.mapParallelSafe(AppConfigProviders.get().threadCount, sources.size) { source ->
                     val book = WebBook.preciseSearchAwait(source, name, author).getOrThrow()
                     if (book.tocUrl.isEmpty()) {
@@ -1327,15 +1139,21 @@ class ReaderScreenModel(
                     Triple(book, toc, source)
                 }.take(1).onEach { (book, toc, source) ->
                     // 对照原版 changeTo(curBookSource!!, book, toc): 新书源即搜索命中的 source,
-                    // 落地语义同 [changeTo] (迁移+落库+重装)
-                    changeTo(source, book, toc)
+                    // 落地语义同手动 changeTo (迁移+落库+重装); 必须等待提交完成，
+                    // 让失败进入下方 catch 统一显示失败/恢复缓存。
+                    if (session === BookSessionStore.current(readBook) && session.current.key == key) {
+                        changeToAndAwait(session, source, book, toc)
+                    }
                 }.onEmpty {
                     throw NoStackTraceException("没有合适书源")
-                }.onCompletion {
-                    readBook.upMsg(null)
-                }.catch {
-                AppLog.put("自动换源失败\n${it.message}", it)
-                Toasters.get().toast("自动换源失败\n${it.message}")
+                }.catch { e ->
+                    if (e is CancellationException) throw e
+                    if (session !== BookSessionStore.current(readBook) || session.current.key != key) {
+                        return@catch
+                    }
+                    val message = "自动换源失败\n${e.message}"
+                    readBook.upMsg(message.takeIf { readBook.curTextChapter.value == null })
+                    AppLog.put(message, e, true)
                 }.collect()
         }
     }
@@ -1351,37 +1169,45 @@ class ReaderScreenModel(
     /**
      * 整书换源落地（对照 app 端 `BaseReadViewModel.changeTo`）。
      *
-     * 换源页只负责搜出 (source, newBook, toc)，迁移与落库必须在此完成：
-     * 迁移进度/分组等字段 → 删旧书 → 插新书 → 插新目录，最后重新装载。
-     * 少任一步都会导致书架残留旧书或目录取不到（新目录只存在于内存）。
+     * 迁移、事务、转绑和发布均归 `BookSession.changeSource`: 调用方不再重复落库/装载;
+     * 成功后引擎由会话 state 观察按成功换源后的逻辑切换实际内容 (不重新拉取、不再迁移)。
      */
     fun changeTo(source: BookSource, newBook: Book, toc: List<BookChapter>) {
+        val session = BookSessionStore.current(readBook) ?: return
         scope.launch {
-            runCatching {
-                currentBook?.changeSourceTo(newBook, toc)
-                readBook.loadBook(newBook)
-                withContext(mainDispatcher) {
-                    ensureActive()
-                    // 页内换源成功后更新接纳内容身份
-                    val key = BookContentKey(newBook.bookUrl, newBook.origin)
-                    if (acceptedContentKey != key) {
-                        viewModel.clearPublishedIdentity()
-                        progressUploadedIdentity = null
-                    }
-                    acceptedContentKey = key
-                    clearPendingLocate()
-                    readBook.bookSourceValue = source
-                    // 对照原版 chapterListData.postValue(toc): 目录先进内存,
-                    // 未入书架的书没落库, 少了这步会再回源拉一次目录
-                    readBook.updateChapterList(toc)
-                    viewModel.markUserChapterSelection()
-                    // 对照 onSourceChanged: ReadBook.initData(book) + loadContent
-                    viewModel.loadChapter(newBook.durChapterIndex, null, false)
-                }
-            }.onFailure {
-                currentCoroutineContext().ensureActive()
-                AppLog.put("换源失败\n$it", it, true)
+            try {
+                changeToAndAwait(session, source, newBook, toc)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("换源失败\n$e", e, true)
             }
+        }
+    }
+
+    /**
+     * 整书换源提交的共同 suspend 实现 (手动 [changeTo] 与自动换源共用)。
+     *
+     * 迁移、事务、转绑和发布均归 [BookSession.changeSource]; 成功后才通知缓存归属
+     * 并允许未生效书身份接入完整内容请求。调用方在需要捕获/等待失败时直接 await。
+     */
+    private suspend fun changeToAndAwait(
+        session: BookSession,
+        source: BookSource,
+        newBook: Book,
+        toc: List<BookChapter>,
+    ) {
+        val oldBook = session.current.book.sessionCopy()
+        val loaded = session.changeSource(source, newBook, toc)
+        val current = session === BookSessionStore.current(readBook)
+        if (current) readBook.upMsg(null)
+        onBookSourceChangeCommitted(oldBook, loaded.book)
+        // 已观察: 会话状态观察按成功换源结果切换实际引擎, 不重复装载;
+        // 未观察到(首装失败等): 按实际结果并入完整内容请求。
+        if (current && !viewModel.isSessionObserved(session)) {
+            val ref = loaded.book.toRouteRef()
+            readBook.progressState { acceptedContentKey = ref.contentKey }
+            contentRequests.value = ContentRequest(ref)
         }
     }
 
@@ -1396,16 +1222,13 @@ class ReaderScreenModel(
     /** 存跳转前进度快照 (对照原版 ReadBook.saveCurrentBookProgress, 已有快照时不覆盖) */
     fun saveCurrentBookProgress() = readBook.saveCurrentBookProgress()
 
-    /**
-     * 恢复并清空快照 (对照原版 ReadBook.restoreLastBookProgress)。
-     *
-     * 落位走 [ReadBookViewModelShared.setProgress]：只有它会排版并回填滑窗。
-     */
+    /** 恢复跳转前的快照，位置未变时保留正在排版的正文。 */
     fun restoreLastBookProgress() {
         val progress = readBook.lastBookProgress ?: return
         readBook.lastBookProgress = null
-        viewModel.markUserChapterSelection()
-        viewModel.setProgress(progress)
+        if (viewModel.positionChanged(progress.durChapterIndex, progress.durChapterPos)) {
+            viewModel.openChapter(progress.durChapterIndex, progress.durChapterPos)
+        }
     }
 
     /** 放弃快照 (对照原版 restoreLastBookProcess 的 noButton/onCancelled 分支) */
@@ -1443,6 +1266,7 @@ class ReaderScreenModel(
     /** 打开对话框; 该对话框已在显示时不重开 (代次只在真正打开时递增) */
     fun postDialogEvent(event: ReaderDialogEvent) {
         if (_dialogSlot.value?.event == event) return
+        // 目录弹窗直接读内容会话 (未入架书也无库行), 不再往目录交接槽写副本
         _dialogSlot.value = DialogSlot(event, dialogTokenSeq.incrementAndGet())
     }
 
@@ -1477,9 +1301,28 @@ class ReaderScreenModel(
         DebugTrace.event("ACTION") { "toc_select from=${viewModel.durChapterIndex.value + 1} to=${index + 1} pos=${pos ?: 0}" }
         // 走 VM.openChapter (对照原版 ReadBookActivity 的 viewModel.openChapter): 跳章位置
         // 与装载一起进 VM, 由装载任务在装载前落位; 直调 loadChapter 会丢这条语义。
-        // 页内选章是最新接纳者: 与提交事务同一门禁排序, 使在飞目录选章 handoff 请求失权
-        readBook.progressGate().withLockBlocking { readBook.tocRequestGeneration = null }
-        viewModel.openChapter(index, durChapterPos = pos ?: 0)
+        // 页内/目录回传选章是用户主动跳章: 正文接纳后要保存进度
+        viewModel.openChapter(index, durChapterPos = pos ?: 0, saveOnAccept = true)
+    }
+
+    /**
+     * 目录弹窗选中章节的入口。
+     *
+     * 弹窗自己的目录 (含反转/重排后的编号) 只用于解析本次点击的章址, 不再当权威目录发布;
+     * 真正目标按冻结章址到内容会话的完整目录里解析, 已知章址不存在则拒绝本次选择。
+     */
+    fun openChapterFromToc(
+        chapters: List<BookChapter>,
+        index: Int,
+        pos: Int? = null,
+        chapterUrl: String? = null,
+    ) {
+        val key = acceptedContentKey ?: return
+        val url = chapterUrl ?: chapters.firstOrNull { it.index == index && it.bookUrl == key.bookUrl }?.url
+            ?: return
+        val ref = readBook.bookValue?.sessionCopy()?.toRouteRef() ?: return
+        val selection = ChapterSelection(key, url, pos ?: 0)
+        scope.launch { acceptRouteContent(ref, null, null, selection) }
     }
 
     override fun onPreRemoved() {
@@ -1513,6 +1356,8 @@ class ReaderScreenModel(
             viewModel.saveProgressOnExit(
                 upload = progressUploadedIdentity != viewModel.publishedIdentity,
             )
+            // 释放本页的会话 owner (朗读已先接管并独立绑定, 会话活到最后 owner 释放)
+            BookSessionStore.release(readBook)
             scope.cancel()
         })
     }
@@ -1544,7 +1389,7 @@ class ReaderScreenModel(
      *
      * - 开始阅读计时 (原版 onResume 首行 ReadTimeRecorder.start(READ_BOOK))
      * - web 端阅读时, app 处于阅读界面, 本地记录会覆盖 web 保存的进度, 在此处恢复
-     *   (原版 onResume else 分支: webBookProgress?.let { setProgress; 置 null })
+     *   (先一次取清待接收进度再应用, 避免应用期间新到达的进度被事后清掉)
      *
      * 网络监听/广播注册/时间刷新等由平台 actual 接入。
      */
@@ -1554,12 +1399,7 @@ class ReaderScreenModel(
             ReadTimeRecorder.Source.READ_BOOK,
             readBook.book.value?.name ?: ""
         )
-        readBook.webBookProgressValue?.let {
-            // 排版路径落位, 见 restoreLastBookProgress
-            viewModel.markUserChapterSelection()
-            viewModel.setProgress(it)
-            readBook.updateWebBookProgress(null)
-        }
+        readBook.takeWebBookProgress()?.let(viewModel::setProgress)
     }
 
     // region 选中文字动作回调（T1: app/desktop 两端 onReplace/onBookmark/onSearchContent 提为共享）
@@ -1742,7 +1582,7 @@ class ReaderScreenModel(
             // 走 VM 的翻页/切章 (与其余所有翻页入口同一条路径): 切章经三章滑窗,
             // 目标章已排版则立即可取页, 未排版则由 VM 的装载任务补上, 下面取不到页时
             // 自然回落"从当前进度读"
-            if (!viewModel.nextPage()) viewModel.moveToNextChapter(userAction = false)
+            if (!viewModel.nextPage()) viewModel.moveToNextChapter()
             pagePos--
         }
         // 翻页后新章尚未排完时取不到页, 退回从当前进度读 (与 startPos=0 同义)
@@ -1767,22 +1607,16 @@ class ReaderScreenModel(
      *   平台 `ReadMenuState.onSeekStop(progress)` 调用本方法。
      */
     fun onSeekStop(progress: Int) {
-        val behavior = PreferenceProviders.get()
-            .getString(PreferKey.progressBarBehavior, "page")
-        when (behavior) {
+        if (isProgressBarPageBehavior()) {
             // 对照原版 onStopTrackingTouch "page" 分支: 直接按页跳转 (原版 page 分支不存快照)
-            "page" -> viewModel.skipToPage(progress)
-
+            viewModel.skipToPage(progress)
+        } else {
             // 对照原版 "chapter" 分支: 首次拖动弹"章节跳转确认", 取消/关闭恢复原进度;
             // 确认后走原版 skipToChapter 语义: 先存跳转前进度快照再跳章 (返回键可恢复)
-            else -> {
-                if (confirmSkipToChapter) {
-                    viewModel.markUserChapterSelection()
-                    saveCurrentBookProgress()
-                    viewModel.loadChapter(progress, null, false)
-                } else {
-                    postDialogEvent(ReaderDialogEvent.ChapterJumpConfirm(progress))
-                }
+            if (confirmSkipToChapter) {
+                skipToChapter(progress)
+            } else {
+                postDialogEvent(ReaderDialogEvent.ChapterJumpConfirm(progress))
             }
         }
     }
@@ -1791,9 +1625,13 @@ class ReaderScreenModel(
     fun confirmChapterJump(progress: Int, token: Long) {
         clearDialogEvent(token)
         confirmSkipToChapter = true
-        viewModel.markUserChapterSelection()
+        skipToChapter(progress)
+    }
+
+    private fun skipToChapter(index: Int) {
+        if (index !in 0 until readBook.chapterSize || index == readBook.durChapterIndexValue) return
         saveCurrentBookProgress()
-        viewModel.loadChapter(progress, null, false)
+        viewModel.openChapter(index, saveOnAccept = true)
     }
 
     // endregion

@@ -72,7 +72,11 @@ val gitCommits = providers.exec {
 
 android {
     namespace = "io.legado.app"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     signingConfigs {
         // minSdk 24, v2/v3 签名已足够, 关闭 v1 省去 APK 内 JAR 签名清单 (CERT.SF+MANIFEST.MF ~220KB)
@@ -97,14 +101,13 @@ android {
         versionCode = 10000 + gitCommits
         versionName = version
         minSdk = 24
-        targetSdk = 36
-        // 只保留主流密度, 其余密度由 Android 自动缩放; nodpi 覆盖 vector/9-patch 通用资源
-        resourceConfigurations += setOf("xxhdpi", "xhdpi", "nodpi")
+        targetSdk = 37
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         base.archivesName.set("${name}_${version}")
 
         val cronetVersion = libs.versions.cronet.get()
-        val cronetMainVersion = cronetVersion.substring(0, cronetVersion.indexOf('.')) + ".0.0.0"
+        // cronet-bundled 500.1.0 内置 Chromium 155，升级 cronet 时同步核对内核主版本
+        val cronetMainVersion = "155.0.0.0"
         buildConfigField("String", "Cronet_Version", "\"$cronetVersion\"")
         buildConfigField("String", "Cronet_Main_Version", "\"$cronetMainVersion\"")
     }
@@ -212,7 +215,7 @@ android {
     lint {
         disable += listOf(
             "MissingTranslation", "NewerVersionAvailable", "GradleDependency",
-            // targetSdk 36 是产品决策 (升 37 引入 Android 16 行为变更, 需单独回归验证)
+            // targetSdk 固定 37 是产品决策，不随 compileSdk 的 minorApiLevel 自动调整
             "OldTargetApi",
             // AGP 8.13.2 是刻意保持 (AGP 9 破坏性变更, 见 build-logic 注释), 暂不升级
             "AndroidGradlePluginVersion",
@@ -339,8 +342,8 @@ dependencies {
     implementation(libs.zxing.core)
     implementation(libs.okio)
     implementation(libs.play.services.cronet)
-    implementation(libs.cronet.api)
-    implementation(libs.cronet.embedded)
+    implementation(libs.cronet.core)
+    implementation(libs.cronet.bundled)
 
     implementation(libs.coil3.compose)
     implementation(libs.coil3.gif)

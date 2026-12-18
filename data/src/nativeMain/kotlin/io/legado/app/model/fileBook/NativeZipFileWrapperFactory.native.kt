@@ -11,6 +11,7 @@ import io.legado.app.lib.webdav.WebDavException
 import io.legado.app.utils.File
 import io.legado.app.utils.InputStream
 import io.legado.app.utils.toInputStream
+import io.legado.app.utils.ignoreError
 import io.legado.app.help.coroutine.runBlockingInScope
 import okio.Buffer
 import okio.FileHandle
@@ -74,10 +75,10 @@ internal class NativeZipFileWrapper(private val filePath: String) : ZipFileWrapp
 
     override fun close() {
         synchronized(lock) {
-            runCatching { core.close() }
+            ignoreError { core.close() }
             handle?.let { h ->
                 handle = null
-                runCatching { runBlockingInScope(EmptyCoroutineContext) { h.close() } }
+                ignoreError { runBlockingInScope(EmptyCoroutineContext) { h.close() } }
             }
         }
     }
@@ -126,10 +127,6 @@ internal fun FileHandle.readRangeAt(offset: Long, length: Int): ByteArray {
 class NativeZipFileWrapperFactory : ZipFileWrapperFactory {
 
     override fun create(book: Book): ZipFileWrapperFactory.CreateResult? = runCatching {
-        // 有本次协调旁路地址时一定是本地文件, 不按 bookUrl 误判远程
-        if (FileBookOperationPath.current() != null) {
-            return@runCatching createLocal(book)
-        }
         val url = book.bookUrl
         when {
             url.startsWith(BookType.webDavTag) || url.startsWith("http") -> createRemote(book)
@@ -168,8 +165,7 @@ class NativeZipFileWrapperFactory : ZipFileWrapperFactory {
 
     private fun createLocal(book: Book): ZipFileWrapperFactory.CreateResult? {
         // 本地路径取解析后的可用引用 (引用失效时按文件名在书籍保存位置/导入目录找回, 只定位不回写)
-        val path = FileBookOperationPath.current()
-            ?: LocalBookLocators.get().getReadableFileRef(book) ?: return null
+        val path = LocalBookLocators.get().getReadableFileRef(book) ?: return null
         val lower = path.lowercase()
         if (!lower.endsWith(".cbz") && !lower.endsWith(".zip")) return null
         val file = File(path)

@@ -15,7 +15,6 @@ import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.config.registerOhosProviders
 import io.legado.app.help.crash.NativeCrashLogWriter
-import io.legado.app.help.source.SourceHelp
 import io.legado.app.ui.association.LegadoDeepLinkHandler
 import io.legado.app.ui.root.AppNavigatorProviders
 import io.legado.app.ui.root.AppRoute
@@ -86,7 +85,7 @@ import kotlin.native.CName
  * ArkTS 主线程不会调用这些函数, napi 层应在 worker 线程调用)。
  *
  * ## 编译要求
- * - Kotlin/Native ohosArm64 target 启用 (`-PenableOhosTarget=true`)
+ * - Kotlin/Native linuxArm64 target 启用 (`-PenableOhosTarget=true`)
  * - `binaries.sharedLib` 配置输出名为 `legado_shared` 的 .so
  *   (见 ui/build.gradle.kts sharedLib 段落注释)
  * - DevEco Studio 编译 entry 模块时把 .so 一起打包到 HAP
@@ -357,7 +356,6 @@ fun importBookSource(json: CPointer<ByteVar>): Int {
         runBlocking {
             valid.forEach {
                 AppDbProviders.get().bookSourceDao.insert(it)
-                SourceHelp.evict(it.bookSourceUrl)
             }
         }
         valid.size

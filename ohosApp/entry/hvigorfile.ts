@@ -20,6 +20,7 @@ function legadoNativeLibrariesPlugin(): HvigorPlugin {
         run: async () => {
           // 不再用“产物已存在”跳过: Gradle 的 stageOhosNativeLibraries 是增量 Copy,
           // 源 .so/API 头更新时会自动覆盖; 旧逻辑会让 HAP 一直打包上一次的 .so。
+          // Gradle 的 prepareOhosNativeAnnotationAgent 会自动准备并注入 Native agent。
           // Windows 的 .bat 经 PowerShell 启动；macOS/Linux 直接执行 Gradle Wrapper。
           // 子构建必须 --no-daemon：常驻 daemon 会继承输出管道，使 execFileAsync 无法结束。
           const gradleArgs = [

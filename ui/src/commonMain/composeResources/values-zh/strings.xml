@@ -88,6 +88,7 @@
     <string name="speak_engine">朗读引擎</string>
     <string name="sys_tts_config">系统 TTS 设置</string>
     <string name="sys_tts_config_summary">打开系统 TTS 设置界面</string>
+    <string name="cannot_open_system_tts_settings">无法打开系统朗读设置</string>
     <string name="chapter_list">目录</string>
     <string name="bookmark">书签</string>
     <string name="export">导出</string>
@@ -178,6 +179,7 @@
     <string name="enable_selection">启用所选</string>
     <string name="disable_selection">禁用所选</string>
     <string name="selection_to_top">置顶所选</string>
+    <string name="selection_unpin">取消置顶所选</string>
     <string name="selection_to_bottom">置底所选</string>
     <string name="export_selection">导出所选</string>
     <string name="book_info">书籍信息</string>
@@ -448,7 +450,6 @@
     <string name="bookshelf_px_0">按阅读时间</string>
     <string name="bookshelf_px_1">按更新时间</string>
     <string name="bookshelf_px_2">按书名</string>
-    <string name="bookshelf_px_3">手动排序</string>
     <string name="bookshelf_px_4">综合排序</string>
     <string name="bookshelf_px_5">按作者</string>
     <string name="theme_list">主题列表</string>
@@ -515,10 +516,9 @@
     <string name="explore_style">样式</string>
     <string name="explore_style_video">视频</string>
     <string name="home">主页</string>
-    <string name="home_manage">管理组件</string>
+    <string name="home_manage">栏目管理</string>
     <string name="home_more">更多</string>
-    <string name="home_tab_empty">此分组无组件，点击右上角+添加</string>
-    <string name="home_tab_manage">管理分组</string>
+    <string name="home_tab_empty">此分组无栏目，点击右上角+添加</string>
     <string name="my">我的</string>
     <string name="language">语言</string>
     <string name="add_to_text_context_menu_s">长按文字在操作菜单中显示阅读</string>
@@ -776,7 +776,6 @@
     <string name="book_sort_reading_time">按阅读时间</string>
     <string name="book_sort_update_time">按更新时间</string>
     <string name="book_sort_name">按书名</string>
-    <string name="book_sort_manual">手动排序</string>
     <string name="book_sort_comprehensive">综合排序</string>
     <string name="book_sort_author">按作者</string>
     <string name="txt_toc_rule_edit_name">名称</string>
@@ -1096,9 +1095,9 @@
     <string name="home_style_infinite_grid">瀑布网格</string>
     <string name="home_style_cover_row">横向封面</string>
     <string name="home_style">样式</string>
-    <string name="home_add_section">添加组件</string>
-    <string name="home_edit_section">编辑组件</string>
-    <string name="home_section_title">组件标题</string>
+    <string name="home_add_section">添加栏目</string>
+    <string name="home_edit_section">编辑栏目</string>
+    <string name="home_section_title">栏目标题</string>
     <string name="home_select_source">选择书源</string>
     <string name="home_select_category">选择分类</string>
     <string name="home_pick_favorite">从收藏中选取</string>
@@ -1112,11 +1111,11 @@
     <string name="home_tab_edit">编辑分组</string>
     <string name="home_tab_title">分组名称</string>
     <string name="home_tab_name_duplicate">分组名称已存在</string>
-    <string name="home_tab_section_count">%1$d 个组件</string>
+    <string name="home_tab_section_count">%1$d 个栏目</string>
     <string name="home_tab_delete_confirm">删除分组"%1$s"？</string>
-    <string name="home_tab_delete_confirm_with_sections">分组"%1$s"包含%2$d个组件，将一并删除</string>
-    <string name="home_manage_for_tab">管理"%1$s"组件</string>
-    <string name="home_manage_empty">此分组无组件，点击右上角+添加</string>
+    <string name="home_tab_delete_confirm_with_sections">分组"%1$s"包含%2$d个栏目，将一并删除</string>
+    <string name="home_manage_for_tab">管理"%1$s"栏目</string>
+    <string name="home_add_pick_explore">从书源发现分类中选取</string>
     <string name="load_default_http_tts_failed">加载默认 HttpTTS 失败
 %1$s</string>
     <string name="webdav_sync_progress_failed">WebDav 同步阅读进度失败
@@ -1411,6 +1410,7 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="text_font">字体</string>
     <string name="text_font_weight_converter">文章字重切换</string>
     <string name="text_indent">缩进</string>
+    <string name="text_indent_level">缩进%1$d</string>
     <string name="text_letter_spacing">字距</string>
     <string name="text_underline">文字下划线</string>
     <string name="threads_num">当前线程数 %s</string>
@@ -1756,7 +1756,6 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
         <item>按阅读时间</item>
         <item>按更新时间</item>
         <item>按书名</item>
-        <item>手动排序</item>
         <item>综合排序</item>
         <item>按作者</item>
     </string-array>

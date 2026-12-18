@@ -16,6 +16,9 @@ import io.legado.app.help.AppWebDavShared.rootWebDavUrl
 import io.legado.app.help.AppWebDavShared.upConfig
 import io.legado.app.help.AppWebDavShared.uploadBookProgress
 import io.legado.app.help.book.LocalBookLocators
+import io.legado.app.help.book.isNotShelf
+import io.legado.app.model.session.BookSessionStore
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.help.book.getRemoteUrl
 import io.legado.app.help.book.requireBookSaveDir
 import io.legado.app.model.fileBook.FileBookProviders
@@ -38,14 +41,16 @@ import io.legado.app.lib.webdav.WebDavAuthProvider
 import io.legado.app.lib.webdav.WebDavException
 import io.legado.app.lib.webdav.WebDavFile
 import io.legado.app.lib.webdav.isRequestUrlInScope
+import io.legado.app.lib.webdav.serverAuthProvider
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
-import io.legado.app.model.analyzeRule.CustomUrl
+import io.legado.app.model.fileBook.FileBookRemoteImportShared
 import io.legado.app.utils.AlphanumComparator
 import io.legado.app.utils.GSON
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.isJson
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.isNetworkAvailable
 import io.legado.app.utils.normalizeFileName
 import io.legado.app.utils.replaceReservedChar
@@ -192,6 +197,24 @@ object AppWebDavShared {
     fun webDavForPath(path: String): WebDav? =
         if (AnalyzeUrlCore(path).serverID != null) WebDav.fromPath(path)
         else webDavForDefaultConfig(path)
+
+    /** 按路径取客户端；默认服务器首次访问前补一次配置认证，随后复用 [webDavForDefaultConfig]。 */
+    suspend fun webDavForPathAwait(path: String): WebDav? {
+        val serverId = AnalyzeUrlCore(path).serverID
+        if (serverId != null) {
+            val config = AppDbProviders.get().serverDao.get(serverId)?.getWebDavConfig()
+                ?: throw WebDavException("Unexpected WebDav Authorization")
+            return WebDav(path, Authorization(config), serverAuthProvider(serverId))
+        }
+        if (authorization == null) {
+            try {
+                upConfig()
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+            }
+        }
+        return webDavForDefaultConfig(path)
+    }
 
     /**
      * 一次配置快照 (账号 + 密码 + 根地址)。
@@ -509,7 +532,7 @@ object AppWebDavShared {
         if (!isNetworkAvailable()) return
         // app 端 AppWebDav 在 init 块里 upConfig, 本对象无 init, 首次导出时补一次认证
         if (authorization == null) {
-            runCatching { upConfig() }
+            ignoreError { upConfig() }
             currentCoroutineContext().ensureActive()
         }
         val auth = authorization ?: return
@@ -527,6 +550,10 @@ object AppWebDavShared {
      * 用 [LocalBookLocators] 取本地文件路径, 取不到时回退仓库现有的
      * [uploadLocalBook] 通道 (Android 实现自读 `content://` 流后按字节上传) —— 平台差异完全落在既有
      * expect/actual 内, 共享层不需要新的平台钩子。
+     *
+     * 上传成功后只更新**实际同书同来源**记录的 origin/lastCheckTime: 上传是网络操作,
+     * 期间书可能已被换源/删除或其他写入改动; 按最新行核实来源后只改这两列,
+     * 不用上传前快照整行覆盖并发字段。
      *
      * @param book 书籍实体 (须为本地书, 否则上传会失败报错)
      * @param serverID 远程服务器 ID (默认 null, 与 app 端 defaultBookWebDav 一致)
@@ -550,11 +577,12 @@ object AppWebDavShared {
             // content:// 等无文件系统路径的引用: 走既有平台通道 (Android 自读流后按字节上传)
             webDav.uploadLocalBook(book.bookUrl)
         }
-        book.origin = BookType.webDavTag + CustomUrl(putUrl)
-            .putAttribute("serverID", serverID)
-            .toString()
-        book.lastCheckTime = systemCurrentTimeMillis()
-        AppDbProviders.get().bookDao.update(book)
+        commitUploadedBook(book, putUrl, serverID)
+    }
+
+    /** 各端上传文件后只改同一记录的来源和检查时间，现有目录仍属于这个本地文件。 */
+    internal suspend fun commitUploadedBook(book: Book, putUrl: String, serverID: Long?) {
+        BookSessionStore.updateLocalOrigin(book, FileBookRemoteImportShared.remoteOrigin(putUrl, serverID))
     }
 
     /**
@@ -759,12 +787,17 @@ object AppWebDavShared {
         if (progress == null || progress.durChapterIndex < book.durChapterIndex ||
             (progress.durChapterIndex == book.durChapterIndex && progress.durChapterPos < book.durChapterPos)
         ) {
-            val fresh = AppDbProviders.get().bookDao.getBook(book.bookUrl) ?: book
+            val fresh = AppDbProviders.get().bookDao.getBook(book.bookUrl) ?: book.sessionCopy()
+            if (fresh.origin != book.origin || fresh.name != book.name || fresh.author != book.author) return
             val syncTimeBefore = fresh.syncTime
             uploadBookProgress(fresh, toast = manual, onSuccess = onUploadSuccess)
             if (fresh.syncTime != syncTimeBefore) {
-                book.syncTime = fresh.syncTime
-                AppDbProviders.get().bookDao.upSyncTime(fresh.bookUrl, fresh.syncTime)
+                if (book.origin == fresh.origin && book.name == fresh.name && book.author == fresh.author) {
+                    book.syncTime = fresh.syncTime
+                }
+                AppDbProviders.get().bookDao.upSyncTime(
+                    fresh.bookUrl, fresh.origin, fresh.name, fresh.author, fresh.syncTime,
+                )
             }
         } else if (progress.durChapterIndex > book.durChapterIndex ||
             progress.durChapterPos > book.durChapterPos
@@ -779,6 +812,8 @@ object AppWebDavShared {
      * 拉取所有书籍进度并写回本地数据库 (仅当云端进度比本地新时更新)。
      *
      * 与 app 端 [io.legado.app.help.AppWebDav.downloadAllBookProgress] 同语义。
+     * 下载/解析在事务外; 写回前在同一事务内重读该书最新行, 用最新行判断同步时间与进度,
+     * 只 PATCH 同步进度五列, 不带旧快照整行覆盖 (不碰 pinned/分组/元数据)。
      */
     suspend fun downloadAllBookProgress() {
         val auth = authorization ?: return
@@ -787,7 +822,8 @@ object AppWebDavShared {
         val bookProgressFiles = WebDav(bookProgressUrl, auth, dynamicAuth).listFiles()
         val map = hashMapOf<String, WebDavFile>()
         bookProgressFiles.forEach { map[it.displayName] = it }
-        AppDbProviders.get().bookDao.all().forEach { book ->
+        val appDb = AppDbProviders.get()
+        appDb.bookDao.all().forEach { book ->
             val progressFileName = getProgressFileName(book.name, book.author)
             val webDavFile = map[progressFileName] ?: return@forEach
             if (webDavFile.lastModify <= book.syncTime) {
@@ -795,16 +831,26 @@ object AppWebDavShared {
                 return@forEach
             }
             getBookProgress(book)?.let { bookProgress ->
-                if (bookProgress.durChapterIndex > book.durChapterIndex
-                    || (bookProgress.durChapterIndex == book.durChapterIndex
-                        && bookProgress.durChapterPos > book.durChapterPos)
-                ) {
-                    book.durChapterIndex = bookProgress.durChapterIndex
-                    book.durChapterPos = bookProgress.durChapterPos
-                    book.durChapterTitle = bookProgress.durChapterTitle
-                    book.durChapterTime = bookProgress.durChapterTime
-                    book.syncTime = systemCurrentTimeMillis()
-                    AppDbProviders.get().bookDao.update(book)
+                appDb.runInTransactionSuspending {
+                    // 下载期间进度/来源可能又变了: 判断与写入以事务内最新行为准
+                    val latest = appDb.bookDao.getBook(book.bookUrl)
+                    if (latest != null && latest.origin == book.origin && !latest.isNotShelf &&
+                        latest.name == book.name && latest.author == book.author &&
+                        webDavFile.lastModify > latest.syncTime &&
+                        (bookProgress.durChapterIndex > latest.durChapterIndex
+                            || (bookProgress.durChapterIndex == latest.durChapterIndex
+                                && bookProgress.durChapterPos > latest.durChapterPos))
+                    ) {
+                        appDb.bookDao.patchSyncedProgress(
+                            bookUrl = latest.bookUrl,
+                            origin = latest.origin,
+                            index = bookProgress.durChapterIndex,
+                            pos = bookProgress.durChapterPos,
+                            title = bookProgress.durChapterTitle,
+                            time = bookProgress.durChapterTime,
+                            syncTime = systemCurrentTimeMillis(),
+                        )
+                    }
                 }
             }
         }
