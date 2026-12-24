@@ -7,7 +7,6 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { BusinessError } from '@ohos.base';
 import { BridgeRequest, BridgeResponse, dispatchBridgeRequest } from './BridgeDispatch';
 import { ensurePermissionGranted } from './PermissionBridgeHandler';
-import { arrayBufferToBase64, base64ToArrayBuffer } from './BridgeCodec';
 
 /** 同一时刻只允许一个系统选择器: 旧调用真实结束 (含用户取消) 前不放行新调用。 */
 let pickerOccupied = false;
@@ -29,6 +28,7 @@ let pickerBusy = false;
 const pendingFilePickerIds: Set<number> = new Set<number>();
 // 当前真正起跑的请求: 取消只撤排队项, 运行项保持 pending 直到 SDK 真实回执/通道排空
 let runningPickerId: number = -1;
+let runningCancelled = false;
 // 来源代次接纳: 低于 minValidGen 的队列项属于已失效源, 不得再启动
 let maxSeenGen: number = 0;
 let minValidGen: number = 0;
@@ -47,7 +47,7 @@ const cancelledCopyDirs: Set<string> = new Set<string>();
  * ## 请求 (Kotlin → ArkTS)
  * {
  *   "requestId": <number>,
- *   "action": "pickDocuments" | "pickDocumentContent" | "pickDirectory"
+ *   "action": "pickDocuments" | "copyDocumentTo" | "pickDirectory"
  *             | "activateDirectoryPermissions" | "saveImageToAlbum",
  *   "payload": "<JSON string, action-specific>"
  * }
@@ -58,10 +58,10 @@ const cancelledCopyDirs: Set<string> = new Set<string>();
  *   "allowsMultiple": <boolean>
  * }
  *
- * ## pickDocumentContent payload
- * {
- *   "uri": "<string>"  // pickDocuments 返回的 URI
- * }
+ * ## copyDocumentTo payload
+ * { uri, destDir, destPath }
+ * ## saveImageToAlbum payload
+ * { extension, srcPath, size }
  *
  * ## pickDirectory payload
  * {}  // 无参数, maxSelectNumber 固定为 1
@@ -69,7 +69,7 @@ const cancelledCopyDirs: Set<string> = new Set<string>();
  * ## 响应 (ArkTS → Kotlin)
  * - pickDocuments 成功: `{ ok: true, uris: ["<uri1>", "<uri2>", ...] }`
  * - pickDocuments 用户取消: `{ ok: true, cancelled: true }`
- * - pickDocumentContent 成功: `{ ok: true, data: "<base64>" }`
+ * - copyDocumentTo / saveImageToAlbum 成功: `{ ok: true }`
  * - pickDirectory 成功 (2in1/Tablet): `{ ok: true, uris: ["<dirUri>"], paths: ["<沙箱路径>"] }`
  *   paths 为 fileUri.FileUri(uri).path 官方转换结果 (与 uris 一一对应);
  *   授权已持久化 (persistPermission READ_MODE | WRITE_MODE), 持久化失败 →
@@ -105,7 +105,6 @@ let abilityContext: common.UIAbilityContext | undefined;
 interface FilePickerResponse extends BridgeResponse {
   uris?: string[];
   cancelled?: boolean;
-  data?: string;
   // pickDirectory: 与 uris 一一对应的沙箱路径 (fileUri.FileUri(uri).path 官方转换; Phone 分支不转换)
   paths?: string[];
   // BusinessError.code (801=Capability not supported, 13900001=Operation not permitted 等)
@@ -135,17 +134,14 @@ interface CopyDocumentPayload {
   destDir: string;
 }
 
-interface PickDocumentContentPayload {
-  uri: string;
-}
-
 interface PickDirectoryPayload {
   // 无参数 (maxSelectNumber 固定为 1)
 }
 
 interface SaveImageToAlbumPayload {
   extension: string; // 图片扩展名 (不含点), KMP 按字节魔数判定
-  data: string; // base64 编码的图片字节
+  srcPath: string;
+  size: number;
 }
 
 // ===== 后缀过滤项拼装 =====
@@ -215,6 +211,7 @@ function cancelQueued(targetId: number): void {
     // 既不在队列也不是运行项: 残留登记直接清理
     pendingFilePickerIds.delete(targetId);
   }
+  if (runningPickerId === targetId) runningCancelled = true;
   // 运行项: pending 保留, 等 SDK 真实回执或窗口 drain 显式结束
 }
 
@@ -291,6 +288,7 @@ function runPickerRequest(requestJson: string, callback: FilePickerCallback, req
     return;
   }
   pickerBusy = true;
+  runningCancelled = false;
   runningPickerId = requestId;
   dispatchBridgeRequest(requestJson, 'FilePickerBridge', handleAction,
     (id: number, resultJson: string): void => {
@@ -342,7 +340,6 @@ export function drainFilePickerRequests(): number[] {
 async function handleAction(req: BridgeRequest): Promise<FilePickerResponse> {
   switch (req.action) {
     case 'pickDocuments': return await handlePickDocuments(req.payload ?? '');
-    case 'pickDocumentContent': return await handlePickDocumentContent(req.payload ?? '');
     case 'copyDocumentTo': return await handleCopyDocumentTo(req.payload ?? '', req.gen ?? 0);
     case 'cleanupDir': {
       const p = JSON.parse(req.payload ?? '{}') as CopyDocumentPayload;
@@ -350,7 +347,7 @@ async function handleAction(req: BridgeRequest): Promise<FilePickerResponse> {
     }
     case 'pickDirectory': return await handlePickDirectory(req.payload ?? '');
     case 'activateDirectoryPermissions': return await handleActivateDirectoryPermissions(req.payload ?? '');
-    case 'saveImageToAlbum': return await handleSaveImageToAlbum(req.payload ?? '');
+    case 'saveImageToAlbum': return await handleSaveImageToAlbum(req.payload ?? '', req.gen ?? 0);
     default: return { ok: false, error: 'unknown action: ' + req.action };
   }
 }
@@ -440,13 +437,24 @@ function requestCopyCleanup(p: CopyDocumentPayload): boolean {
   return cleanupCopyTarget(p);
 }
 
+// 只把文件描述符交给 SDK。目的文件关闭成功后调用方才可报告成功。
+async function copyToTarget(src: fs.File, target: string, mode: number, expected: number): Promise<void> {
+  const dst = await fs.open(target, mode);
+  try {
+    await fs.copyFile(src.fd, dst.fd);
+    if (expected > 0 && (await fs.stat(dst.fd)).size !== expected) {
+      throw new Error('文件复制长度不符');
+    }
+  } finally {
+    await fs.close(dst);
+  }
+}
+
 async function handleCopyDocumentTo(payload: string, requestGen: number): Promise<FilePickerResponse> {
   if (!canIUse('SystemCapability.FileManagement.File.FileIO')) {
     return { ok: false, code: 801, error: '设备不支持文件 IO 能力' };
   }
   const p = JSON.parse(payload) as CopyDocumentPayload;
-  let src: fs.File | undefined;
-  let dst: fs.File | undefined;
   let created = false;
   let success = false;
   if (cancelledCopyDirs.has(p.destDir)) {
@@ -456,78 +464,28 @@ async function handleCopyDocumentTo(payload: string, requestGen: number): Promis
   }
   try {
     // 递归创建父目录: 冷启动/清缓存后 cacheDir/filePicker 可能不存在
-    fs.mkdirSync(p.destDir, true);
+    await fs.mkdir(p.destDir, true);
     created = true;
-    src = fs.openSync(p.uri, fs.OpenMode.READ_ONLY);
-    dst = fs.openSync(p.destPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    // SDK 原生异步复制 (fd → fd): 大文件不经过 ArrayBuffer/base64
-    await fs.copyFile(src.fd, dst.fd);
+    const src = await fs.open(p.uri, fs.OpenMode.READ_ONLY);
+    try {
+      // 部分文档提供方没有可用的文件大小，仍允许 SDK 复制。
+      let size = 0;
+      try { size = (await fs.stat(src.fd)).size; } catch (e) { size = 0; }
+      if (runningCancelled || requestGen < minValidGen) return { ok: false, cancelled: true };
+      await copyToTarget(src, p.destPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC, size);
+    } finally {
+      await fs.close(src);
+    }
+    if (runningCancelled || requestGen < minValidGen) return { ok: false, cancelled: true };
     success = true;
     return { ok: true };
   } catch (e) {
     const err = e as BusinessError;
     return { ok: false, code: err.code, error: err.message ?? String(e) };
   } finally {
-    if (src != null) {
-      try { fs.closeSync(src); } catch (e) { console.warn('[FilePickerBridge] close src failed: ' + JSON.stringify(e)); }
-    }
-    if (dst != null) {
-      try { fs.closeSync(dst); } catch (e) { console.warn('[FilePickerBridge] close dst failed: ' + JSON.stringify(e)); }
-    }
     // FD 已关闭: 失败删; 成功但源已失效 (关窗/重绑) 也删; 当前源成功才留给消费侧
     if (created && (!success || requestGen < minValidGen)) {
       cleanupCopyTarget(p);
-    }
-  }
-}
-
-// ===== pickDocumentContent: 调 fs.openSync/readSync 读文件字节, base64 编码返回 =====
-async function handlePickDocumentContent(payload: string): Promise<FilePickerResponse> {
-  if (!canIUse('SystemCapability.FileManagement.File.FileIO')) {
-    return { ok: false, code: 801, error: '设备不支持文件 IO 能力' };
-  }
-  const p = JSON.parse(payload) as PickDocumentContentPayload;
-
-  let file: fs.File | undefined;
-  try {
-    // 以只读模式打开 URI 对应的文件 (DocumentViewPicker 返回的 URI 可直接用 fs.openSync 打开)
-    file = fs.openSync(p.uri, fs.OpenMode.READ_ONLY);
-    const stat = fs.statSync(file.fd);
-    const size = stat.size;
-
-    if (size <= 0) {
-      // 空文件: 返回空 base64 (调用方解码得到 ByteArray(0))
-      return { ok: true, data: '' };
-    }
-
-    // 逐段读到 size 字节 (不传 offset: 由文件指针自然递增): 短读 (实读少于请求)
-    // 继续读剩余部分, 读到 0 字节即文件比 stat 短, 作为真实失败回传, 不静默截断
-    const arrayBuffer = new ArrayBuffer(size);
-    const view = new Uint8Array(arrayBuffer);
-    let readBytes = 0;
-    while (readBytes < size) {
-      const chunk = new ArrayBuffer(size - readBytes);
-      const readLen = fs.readSync(file.fd, chunk);
-      if (readLen <= 0) {
-        return { ok: false, error: 'read stopped at ' + readBytes + '/' + size + ' bytes' };
-      }
-      view.set(new Uint8Array(chunk, 0, readLen), readBytes);
-      readBytes += readLen;
-    }
-    // ArrayBuffer → base64 字符串 (与 ImageBridgeHandler.encode / CryptoBridgeHandler 一致)
-    const base64 = arrayBufferToBase64(arrayBuffer);
-    return { ok: true, data: base64 };
-  } catch (e) {
-    const err = e as BusinessError;
-    return { ok: false, code: err.code, error: err.message ?? String(e) };
-  } finally {
-    if (file != null) {
-      try {
-        fs.closeSync(file);
-      } catch (e) {
-        // close 失败不影响已读取结果, 仅记录日志
-        console.warn('[FilePickerBridge] closeSync failed: ' + JSON.stringify(e));
-      }
     }
   }
 }
@@ -697,10 +655,8 @@ function parentUriOf(uri: string): string | null {
   return parent.includes('://') && parent.indexOf('/', parent.indexOf('://') + 3) < 0 ? null : parent;
 }
 
-// ===== saveImageToAlbum: photoAccessHelper.createAsset 建图库资源, fs.write 写入字节 =====
-// 相册写入只有 ArkTS 有 API (photoAccessHelper), 故 KMP 把字节交到这里落盘;
-// ohos.permission.WRITE_IMAGEVIDEO 是 user_grant (module.json5 已声明), 首次保存时弹窗申请。
-async function handleSaveImageToAlbum(payload: string): Promise<FilePickerResponse> {
+// 授权等待期间页面可能已退出。创建图库资源后将写入做完，避免主动留下空资源。
+async function handleSaveImageToAlbum(payload: string, requestGen: number): Promise<FilePickerResponse> {
   const p = JSON.parse(payload) as SaveImageToAlbumPayload;
   if (abilityContext == null) {
     return { ok: false, error: 'abilityContext not initialized' };
@@ -709,36 +665,26 @@ async function handleSaveImageToAlbum(payload: string): Promise<FilePickerRespon
   if (!granted) {
     return { ok: false, error: 'WRITE_IMAGEVIDEO not granted' };
   }
-  let file: fs.File | undefined;
+  if (runningCancelled || requestGen < minValidGen) return { ok: false, cancelled: true };
   let helper: photoAccessHelper.PhotoAccessHelper | undefined;
   try {
-    // createAsset 返回的 URI 已指向图库中的新文件, 无需沙盒中转
-    helper = photoAccessHelper.getPhotoAccessHelper(abilityContext);
-    const uri = await helper.createAsset(photoAccessHelper.PhotoType.IMAGE, p.extension);
-    file = fs.openSync(uri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-    // 逐段写到全部字节落地 (不传 offset: 由文件指针自然递增); 未写完即真实失败
-    const bytes = base64ToArrayBuffer(p.data);
-    let written = 0;
-    while (written < bytes.byteLength) {
-      const rest = bytes.slice(written);
-      const writeLen = fs.writeSync(file.fd, rest);
-      if (writeLen <= 0) {
-        return { ok: false, error: 'write stopped at ' + written + '/' + bytes.byteLength + ' bytes' };
+    const src = await fs.open(p.srcPath, fs.OpenMode.READ_ONLY);
+    try {
+      if (p.size <= 0 || (await fs.stat(src.fd)).size !== p.size) {
+        return { ok: false, error: '相册临时文件长度不符' };
       }
-      written += writeLen;
+      if (runningCancelled || requestGen < minValidGen) return { ok: false, cancelled: true };
+      helper = photoAccessHelper.getPhotoAccessHelper(abilityContext);
+      const uri = await helper.createAsset(photoAccessHelper.PhotoType.IMAGE, p.extension);
+      await copyToTarget(src, uri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE, p.size);
+      return { ok: true, uris: [uri] };
+    } finally {
+      await fs.close(src);
     }
-    return { ok: true, uris: [uri] };
   } catch (e) {
     console.error('[FilePickerBridge] saveImageToAlbum failed: ' + JSON.stringify(e));
     return { ok: false, error: (e as BusinessError).message ?? String(e) };
   } finally {
-    if (file != null) {
-      try {
-        fs.closeSync(file);
-      } catch (e) {
-        console.warn('[FilePickerBridge] closeSync failed: ' + JSON.stringify(e));
-      }
-    }
     if (helper != null) {
       try {
         // SDK 要求实例不再使用时 release; 已落相册结果不因清理失败冒充未保存

@@ -74,15 +74,20 @@ object NativeCrashLogWriter {
      *
      * 任何一步失败都静默 —— 崩溃路径上不能再抛异常。返回写成功的文件名, 失败为 null。
      */
-    fun writeException(kind: String, detail: String): String? = runCatching {
+    fun writeException(kind: String, detail: String, verify: Boolean = false): String? = runCatching {
         // 异常退出标记: 下次启动提示用户查看崩溃日志 (对照 app 端 CrashHandler.handleException
         // 的 LocalConfig.appCrash = true)
         ignoreError { CrashMarkerProviders.get().mark() }
         val dir = File(crashDir)
         dir.mkdirs()
         cleanupExpired()
-        val name = fileName()
-        File(dir, name).writeText(buildExceptionLog(kind, detail))
+        // 系统可能在同一毫秒补报多起崩溃，避免覆盖已确认保存的上一份现场。
+        val name = if (verify) fileName().removeSuffix(".log") + "-" +
+            io.legado.app.utils.randomUUIDString() + ".log" else fileName()
+        val file = File(dir, name)
+        val text = buildExceptionLog(kind, detail)
+        file.writeText(text)
+        if (verify && file.readText() != text) return@runCatching null
         name
     }.getOrNull()
 

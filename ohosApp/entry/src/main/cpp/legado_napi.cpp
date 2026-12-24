@@ -30,7 +30,7 @@
  * - registerAppVersion(name: string): void  → legado_register_app_version(const char*) (注入版本名)
  *
  * 宿主层崩溃现场落盘 (ArkTS → Kotlin 同步推送, 同 FileDir 模式):
- * - reportHostException(kind: string, detail: string): void
+ * - reportHostException(kind: string, detail: string): boolean
  *                                           → legado_report_host_exception(const char*, const char*)
  *                                             (系统崩溃事件 watcher 把 APP_CRASH 现场交给 KMP 落盘,
  *                                              与 K/N 崩溃日志同目录)
@@ -65,7 +65,7 @@
  * - registerOpenUrlCallback(cb): void       → 同 Toast, 注入 ohos_open_url_dispatch 到 openUrlTsfn
  *                                            (无 openUrlCallback: openUrl 无需返回结果, 与 Toast 同模式)
  *
- * FilePicker tsfn 回调注册 + ArkTS → Kotlin 回调 (KP8+ 新增, 同 Image/Crypto 模式: pickDocuments/pickDocumentContent):
+ * FilePicker tsfn 回调注册 + ArkTS → Kotlin 回调 (KP8+ 新增, 同 Image/Crypto 模式: pickDocuments/copyDocumentTo):
  * - registerFilePickerCallback(cb): void    → 同 Image, 注入 ohos_file_picker_dispatch 到 filePickerTsfn
  * - filePickerCallback(requestId, result): void → ArkTS → Kotlin filePicker 结果 (dlsym legado_file_picker_callback)
  *
@@ -78,11 +78,12 @@
  * ## 同步语义注意
  * 业务类函数 (bookshelfList/searchBook/loadChapter/importBookSource) 内部用 runBlocking
  * 把 suspend DAO 调用转同步, 在 napi 主线程调用可能阻塞 UI。
- * ArkTS 侧应通过 TaskPool / Worker 调用这些函数, 避免阻塞主线程。
+ * ArkTS 优先使用 legado_async.h 注册的 Async 方法，旧接口仅供 Worker 使用。
  */
 
 #include "liblegado_shared_api.h"
 #include "napi/native_api.h"
+#include "legado_async.h"
 #include <dlfcn.h>
 #include <hilog/log.h>
 #include <atomic>
@@ -126,6 +127,7 @@ typedef void (*legado_register_bin_dispatch_fn)(legado_bin_dispatch_fn);
 typedef void (*legado_int64_cstr_bin_void_fn)(int64_t, const char *, const void *, size_t);
 
 // dlsym 加载的函数指针 - 工具类 (KP4)
+static legado_cstr_void_fn g_free_string = nullptr;
 static legado_str_str_fn g_chinese_t2s = nullptr;
 static legado_str_str_fn g_chinese_s2t = nullptr;
 static legado_str_str_fn g_md5_encode = nullptr;
@@ -146,9 +148,6 @@ static legado_cstr_void_fn g_register_cache_dir = nullptr;
 
 // dlsym 加载的函数指针 - 应用版本名注入 (ArkTS → Kotlin 同步推送, 同 FileDir 模式)
 static legado_cstr_void_fn g_register_app_version = nullptr;
-
-// 宿主层异常落盘 (legado_report_host_exception): 双字符串入参
-static legado_cstr_cstr_void_fn g_report_host_exception = nullptr;
 
 // dlsym 加载的函数指针 - 屏幕尺寸注入 (ArkTS → Kotlin 同步推送, 同 FileDir 模式)
 static legado_int_int_void_fn g_register_screen_size = nullptr;
@@ -175,13 +174,9 @@ static legado_register_dispatch_gen_fn g_register_permission_gen_fn = nullptr;
 extern "C" void ohos_window_dispatch_gen(const char *, int64_t, int64_t);
 extern "C" void ohos_file_picker_dispatch_gen(const char *, int64_t, int64_t);
 extern "C" void ohos_permission_dispatch_gen(const char *, int64_t, int64_t);
-static void NotifyDialogRequestFailed(long long, long long);
 static void NotifyDialogChannelClosed(int64_t);
-static void NotifyFilePickerRequestFailed(long long, long long);
-static void NotifyPdfRequestFailed(long long, long long);
 static void NotifyPdfChannelClosed(int64_t);
 static void NotifyFilePickerChannelClosed(int64_t);
-static void NotifyPermissionRequestFailed(long long, long long);
 static void NotifyPermissionChannelClosed(int64_t);
 static legado_register_dispatch_fn g_register_toast_fn = nullptr;
 static legado_register_dispatch_fn g_register_notification_fn = nullptr;
@@ -216,7 +211,7 @@ static legado_int64_cstr_void_fn g_crypto_callback = nullptr;
 // dlsym 加载的函数指针 - OpenUrl tsfn 注入 (KP8+ 新增, 同 Toast 模式, fire-and-forget dispatch)
 static legado_register_dispatch_fn g_register_open_url_fn = nullptr;
 
-// dlsym 加载的函数指针 - FilePicker tsfn 注入 + ArkTS → Kotlin 回调 (KP8+ 新增, 同 Image/Crypto 模式, pickDocuments/pickDocumentContent)
+// dlsym 加载的函数指针 - FilePicker tsfn 注入 + ArkTS → Kotlin 回调 (KP8+ 新增, 同 Image/Crypto 模式, pickDocuments/copyDocumentTo)
 static legado_register_dispatch_fn g_register_file_picker_fn = nullptr;
 static legado_int64_cstr_void_fn g_file_picker_callback = nullptr;
 
@@ -363,73 +358,7 @@ static void PublishChannelEpoch(const char *name, int64_t epoch) {
 }
 
 // ===== 真实 TSFN 对象表 =====
-// 每个注册代次一个对象槽: dispatch 先按来源代次取对象并 acquire, 再投递, 用完 release。
-// 重绑只 release 旧对象的初始引用, 不 abort; 已在飞行的旧源调用仍投旧 TSFN, 不会进新源。
-struct TsfnEntry {
-    napi_threadsafe_function tsfn;
-    int64_t epoch;
-};
-
-struct DispatchPayload {
-    char *json;
-    int64_t request_id;
-    int64_t gen;
-};
-
-static std::mutex g_tsfn_mutex;
-static std::map<int64_t, TsfnEntry*> g_window_entries;
-static std::map<int64_t, TsfnEntry*> g_file_picker_entries;
-static std::map<int64_t, TsfnEntry*> g_permission_entries;
-static std::map<int64_t, TsfnEntry*> g_pdf_entries;
-
-static std::map<int64_t, TsfnEntry*> *EntryMapFor(const char *name) {
-    if (name == nullptr) return nullptr;
-    if (strcmp(name, "Window") == 0) return &g_window_entries;
-    if (strcmp(name, "FilePicker") == 0) return &g_file_picker_entries;
-    if (strcmp(name, "Permission") == 0) return &g_permission_entries;
-    if (strcmp(name, "Pdf") == 0) return &g_pdf_entries;
-    return nullptr;
-}
-
-static bool IsEntryLive(const char *name, TsfnEntry *entry) {
-    std::map<int64_t, TsfnEntry*> *entries = EntryMapFor(name);
-    if (entries == nullptr || entry == nullptr) return false;
-    std::lock_guard<std::mutex> lock(g_tsfn_mutex);
-    auto it = entries->find(entry->epoch);
-    return it != entries->end() && it->second == entry;
-}
-
-/** 关闭窗口/通道: 撤销当前源资格; 新注册的更高代次仍可重新建立。 */
-static void InvalidateChannelSource(const char *name, std::map<int64_t, TsfnEntry*> &entries) {
-    int64_t epoch = CurrentChannelEpoch(name);
-    TsfnEntry *old = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_tsfn_mutex);
-        auto it = entries.find(epoch);
-        if (it != entries.end()) {
-            old = it->second;
-            entries.erase(it);
-        }
-    }
-    if (old != nullptr) {
-        napi_release_threadsafe_function(old->tsfn, napi_tsfn_release);
-    }
-}
-
-static TsfnEntry *AcquireEntry(std::map<int64_t, TsfnEntry*> &entries, int64_t epoch) {
-    std::lock_guard<std::mutex> lock(g_tsfn_mutex);
-    auto it = entries.find(epoch);
-    if (it == entries.end()) return nullptr;
-    TsfnEntry *entry = it->second;
-    // acquire 期间对象不会被 finalize; 调用结束 release 后才允许释放
-    if (napi_acquire_threadsafe_function(entry->tsfn) != napi_ok) return nullptr;
-    return entry;
-}
-
-/** TSFN 真正关闭后的唯一释放点: context/finalize 拥有条目内存。 */
-static void TsfnEntryFinalize(napi_env /*env*/, void *finalize_data, void * /*hint*/) {
-    delete static_cast<TsfnEntry *>(finalize_data);
-}
+#include "legado_tsfn.h"
 
 static bool load_legado_shared() {
     if (g_legado_so != nullptr) return true;
@@ -442,6 +371,7 @@ static bool load_legado_shared() {
     }
 
     // 解析 @CName 导出符号 - 工具类 (KP4)
+    g_free_string = (legado_cstr_void_fn)dlsym(g_legado_so, "legado_free_string");
     g_chinese_t2s = (legado_str_str_fn)dlsym(g_legado_so, "legado_chinese_t2s");
     g_chinese_s2t = (legado_str_str_fn)dlsym(g_legado_so, "legado_chinese_s2t");
     g_md5_encode = (legado_str_str_fn)dlsym(g_legado_so, "legado_md5_encode");
@@ -462,9 +392,6 @@ static bool load_legado_shared() {
 
     // 解析 @CName 导出符号 - 应用版本名注入
     g_register_app_version = (legado_cstr_void_fn)dlsym(g_legado_so, "legado_register_app_version");
-
-    // 解析 @CName 导出符号 - 宿主层异常落盘
-    g_report_host_exception = (legado_cstr_cstr_void_fn)dlsym(g_legado_so, "legado_report_host_exception");
 
     // 解析 @CName 导出符号 - 屏幕尺寸注入
     g_register_screen_size = (legado_int_int_void_fn) dlsym(g_legado_so, "legado_register_screen_size");
@@ -563,6 +490,18 @@ static napi_value CreateMainArkUIViewController(napi_env env, napi_callback_info
     return reinterpret_cast<napi_value>(MainArkUIViewController(env));
 }
 
+// 仅释放 Kotlin 分配的返回值。即使创建 ArkTS 字符串失败也要归还内存。
+static napi_value CopyKotlinString(napi_env env, const char* owned, const char* fallback) {
+    napi_value result = nullptr;
+    napi_status status = napi_create_string_utf8(env, owned ? owned : fallback, NAPI_AUTO_LENGTH, &result);
+    if (owned) g_free_string(owned);
+    if (status != napi_ok) {
+        napi_throw_error(env, nullptr, "Failed to create ArkTS string");
+        return nullptr;
+    }
+    return result;
+}
+
 // ============ 工具类 napi 包装 (KP4 已存在) ============
 
 // napi 包装: chineseT2S(text: string): string
@@ -576,15 +515,10 @@ static napi_value ChineseT2S(napi_env env, napi_callback_info info) {
     char* buf = new char[str_len + 1];
     napi_get_value_string_utf8(env, args[0], buf, str_len + 1, &str_len);
 
-    const char* result = "[mock t2s] (liblegado_shared.so not loaded)";
-    if (load_legado_shared() && g_chinese_t2s != nullptr) {
-        result = g_chinese_t2s(buf);
-    }
+    const char* result = load_legado_shared() && g_free_string && g_chinese_t2s
+        ? g_chinese_t2s(buf) : nullptr;
     delete[] buf;
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    return CopyKotlinString(env, result, "[mock t2s] (liblegado_shared.so not loaded)");
 }
 
 // napi 包装: chineseS2T(text: string): string
@@ -598,15 +532,10 @@ static napi_value ChineseS2T(napi_env env, napi_callback_info info) {
     char* buf = new char[str_len + 1];
     napi_get_value_string_utf8(env, args[0], buf, str_len + 1, &str_len);
 
-    const char* result = "[mock s2t] (liblegado_shared.so not loaded)";
-    if (load_legado_shared() && g_chinese_s2t != nullptr) {
-        result = g_chinese_s2t(buf);
-    }
+    const char* result = load_legado_shared() && g_free_string && g_chinese_s2t
+        ? g_chinese_s2t(buf) : nullptr;
     delete[] buf;
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    return CopyKotlinString(env, result, "[mock s2t] (liblegado_shared.so not loaded)");
 }
 
 // napi 包装: md5Encode(text: string): string
@@ -620,15 +549,10 @@ static napi_value Md5Encode(napi_env env, napi_callback_info info) {
     char* buf = new char[str_len + 1];
     napi_get_value_string_utf8(env, args[0], buf, str_len + 1, &str_len);
 
-    const char* result = "[mock md5] (liblegado_shared.so not loaded)";
-    if (load_legado_shared() && g_md5_encode != nullptr) {
-        result = g_md5_encode(buf);
-    }
+    const char* result = load_legado_shared() && g_free_string && g_md5_encode
+        ? g_md5_encode(buf) : nullptr;
     delete[] buf;
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    return CopyKotlinString(env, result, "[mock md5] (liblegado_shared.so not loaded)");
 }
 
 // napi 包装: formatPercentUs(value: number): string
@@ -640,14 +564,9 @@ static napi_value FormatPercentUs(napi_env env, napi_callback_info info) {
     double value = 0.0;
     napi_get_value_double(env, args[0], &value);
 
-    const char* result = "[mock percent] (liblegado_shared.so not loaded)";
-    if (load_legado_shared() && g_format_percent_us != nullptr) {
-        result = g_format_percent_us(value);
-    }
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    const char* result = load_legado_shared() && g_free_string && g_format_percent_us
+        ? g_format_percent_us(value) : nullptr;
+    return CopyKotlinString(env, result, "[mock percent] (liblegado_shared.so not loaded)");
 }
 
 // napi 包装: isProvidersRegistered(): boolean
@@ -676,14 +595,9 @@ static napi_value RegisterOhosProviders(napi_env env, napi_callback_info info) {
 // napi 包装: bookshelfList(): string (返回 JSON 数组)
 // 注: 内部 runBlocking 转 suspend, 调用方应在 TaskPool/Worker 中调用避免阻塞 UI
 static napi_value BookshelfList(napi_env env, napi_callback_info info) {
-    const char* result = "[]";  // 兜底空数组 (liblegado_shared.so 未加载或异常时)
-    if (load_legado_shared() && g_bookshelf_list != nullptr) {
-        result = g_bookshelf_list();
-    }
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    const char* result = load_legado_shared() && g_free_string && g_bookshelf_list
+        ? g_bookshelf_list() : nullptr;
+    return CopyKotlinString(env, result, "[]");
 }
 
 // napi 包装: searchBook(query: string): string (返回 JSON 数组, 书架内搜索)
@@ -697,15 +611,10 @@ static napi_value SearchBook(napi_env env, napi_callback_info info) {
     char* buf = new char[str_len + 1];
     napi_get_value_string_utf8(env, args[0], buf, str_len + 1, &str_len);
 
-    const char* result = "[]";  // 兜底空数组
-    if (load_legado_shared() && g_search_book != nullptr) {
-        result = g_search_book(buf);
-    }
+    const char* result = load_legado_shared() && g_free_string && g_search_book
+        ? g_search_book(buf) : nullptr;
     delete[] buf;
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    return CopyKotlinString(env, result, "[]");
 }
 
 // napi 包装: loadChapter(bookUrl: string, chapterIndex: number): string (返回章节正文)
@@ -724,15 +633,10 @@ static napi_value LoadChapter(napi_env env, napi_callback_info info) {
     int32_t chapter_index = 0;
     napi_get_value_int32(env, args[1], &chapter_index);
 
-    const char* result = "";  // 兜底空字符串 (缓存未命中或异常时)
-    if (load_legado_shared() && g_load_chapter != nullptr) {
-        result = g_load_chapter(buf, chapter_index);
-    }
+    const char* result = load_legado_shared() && g_free_string && g_load_chapter
+        ? g_load_chapter(buf, chapter_index) : nullptr;
     delete[] buf;
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    return CopyKotlinString(env, result, "");
 }
 
 // napi 包装: chapterList(bookUrl: string): string (返回章节目录 JSON 数组)
@@ -746,15 +650,10 @@ static napi_value ChapterList(napi_env env, napi_callback_info info) {
     char* buf = new char[str_len + 1];
     napi_get_value_string_utf8(env, args[0], buf, str_len + 1, &str_len);
 
-    const char* result = "[]";  // 兜底空数组 (异常时)
-    if (load_legado_shared() && g_chapter_list != nullptr) {
-        result = g_chapter_list(buf);
-    }
+    const char* result = load_legado_shared() && g_free_string && g_chapter_list
+        ? g_chapter_list(buf) : nullptr;
     delete[] buf;
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    return CopyKotlinString(env, result, "[]");
 }
 
 // napi 包装: importBookSource(json: string): number (返回导入数量)
@@ -824,31 +723,25 @@ static napi_value RegisterCacheDir(napi_env env, napi_callback_info info) {
     return ret;
 }
 
-// napi 包装: reportHostException(kind: string, detail: string): void
+// napi 包装: reportHostException(kind: string, detail: string): boolean
 // 系统崩溃事件 watcher 把 APP_CRASH 现场交给 KMP 落盘 (与 K/N 崩溃日志同目录同格式)
 static napi_value ReportHostException(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2] = {nullptr, nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-
-    auto readString = [env](napi_value value) -> char* {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    std::unique_ptr<char[]> text[2];
+    bool valid = napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && argc == 2;
+    for (size_t i = 0; valid && i < 2; ++i) {
         size_t len = 0;
-        napi_get_value_string_utf8(env, value, nullptr, 0, &len);
-        char* buf = new char[len + 1];
-        napi_get_value_string_utf8(env, value, buf, len + 1, &len);
-        return buf;
-    };
-    char* kind = readString(args[0]);
-    char* detail = readString(args[1]);
-
-    if (load_legado_shared() && g_report_host_exception != nullptr) {
-        g_report_host_exception(kind, detail);
+        size_t copied = 0;
+        valid = napi_get_value_string_utf8(env, args[i], nullptr, 0, &len) == napi_ok && len <= INT32_MAX;
+        if (!valid) break;
+        text[i].reset(new (std::nothrow) char[len + 1]);
+        valid = text[i] && napi_get_value_string_utf8(env, args[i], text[i].get(), len + 1, &copied) == napi_ok &&
+                copied == len && !std::memchr(text[i].get(), 0, len);
     }
-    delete[] kind;
-    delete[] detail;
-
-    napi_value ret;
-    napi_get_undefined(env, &ret);
+    bool saved = valid && legado_report_host_exception(text[0].get(), text[1].get()) == 1;
+    napi_value ret = nullptr;
+    napi_get_boolean(env, saved, &ret);
     return ret;
 }
 
@@ -1051,14 +944,13 @@ static void UiStringCallJs(napi_env env, napi_value js_cb, void * /*context*/, v
 
 
 
-// 对话框通道失效 (窗口销毁 / 请求未能投递到 ArkTS): 以 requestId=0 回传;
-// 能确定失败请求时携带 pendingIds, 否则空集 (Kotlin 只结束列出的请求)。
-static void NotifyDialogRequestFailed(long long id, long long gen) {
-    if (g_platform_event == nullptr) return;
-    char payload[192];
+// 单次失败直接回传原请求 ID，通道重绑才使用 ID 0。
+static void NotifyDialogRequestFailed(long long id, long long gen, const char *code) {
+    if (!g_platform_event) return;
+    char payload[256];
     snprintf(payload, sizeof(payload),
-             "{\"type\":\"dialogResult\",\"requestId\":0,\"dialogResult\":\"{\\\"ok\\\":false,\\\"pendingIds\\\":[%lld],\\\"gen\\\":%lld}\"}",
-             id, gen);
+        R"({"type":"dialogResult","requestId":%lld,"dialogResult":"{\"ok\":false,\"code\":\"%s\",\"error\":\"窗口投递失败\",\"requestGen\":%lld}"})",
+        id, code, gen);
     g_platform_event(payload);
 }
 
@@ -1075,58 +967,7 @@ static void NotifyDialogChannelClosed(int64_t old_gen) {
 // 带源代次的投递: 只有本次请求所属注册代次仍是当前代次才投; 旧源请求在该源上直接结束,
 // 不会被投到新注册的窗口通道。
 extern "C" void ohos_window_dispatch_gen(const char *json, int64_t gen, int64_t request_id) {
-    if (json == nullptr) return;
-    TsfnEntry *entry = AcquireEntry(g_window_entries, gen);
-    if (entry == nullptr) {
-        if (request_id > 0) NotifyDialogRequestFailed(request_id, gen);
-        return;
-    }
-    size_t len = strlen(json) + 1;
-    char *dup = (char *) malloc(len);
-    napi_status status = napi_closing;
-    DispatchPayload *payload = nullptr;
-    if (dup != nullptr) {
-        memcpy(dup, json, len);
-        payload = new DispatchPayload{dup, request_id, gen};
-        status = napi_call_threadsafe_function(entry->tsfn, payload, napi_tsfn_nonblocking);
-        if (status != napi_ok) {
-            free(dup);
-            delete payload;
-        }
-    }
-    if (status != napi_ok && request_id > 0) NotifyDialogRequestFailed(request_id, gen);
-    napi_release_threadsafe_function(entry->tsfn, napi_tsfn_release);
-}
-
-// gen 通道 call-js 通用体: 在 ArkTS 主线程执行, 把 data (JSON 串) 包成 napi string 后
-// 调用 ArkTS 回调; 旧源退休/已 abort 都按该请求 id/来源代次失败回执, 不投过期输入。
-static void DispatchGenCallJsCommon(napi_env env, napi_value js_cb, void *context, void *data,
-        const char *channel, void (*failed_fn)(long long, long long)) {
-    if (data == nullptr) return;
-    DispatchPayload *payload = static_cast<DispatchPayload *>(data);
-    char *json = payload->json;
-    TsfnEntry *entry = static_cast<TsfnEntry *>(context);
-    if (!IsEntryLive(channel, entry)) {
-        // 旧源已退休: 不再启动过期输入, 按该请求失败回执
-        failed_fn(payload->request_id, payload->gen);
-        free(json);
-        delete payload;
-        return;
-    }
-    if (js_cb == nullptr || env == nullptr) {
-        // tsfn 已 abort: 回调不再投递, 按该请求 id/来源代次回失败
-        failed_fn(payload->request_id, payload->gen);
-        free(json);
-        delete payload;
-        return;
-    }
-    napi_value json_arg;
-    napi_create_string_utf8(env, json, NAPI_AUTO_LENGTH, &json_arg);
-    napi_value undef;
-    napi_get_undefined(env, &undef);
-    napi_call_function(env, undef, js_cb, 1, &json_arg, nullptr);
-    free(json);
-    delete payload;
+    DispatchGen(g_window_entries, json, gen, request_id, NotifyDialogRequestFailed);
 }
 
 static void WindowCallJs(napi_env env, napi_value js_cb, void *context, void *data) {
@@ -1479,12 +1320,13 @@ REGISTER_TSFN_CALLBACK(Image, ImageCallJs, g_image_tsfn, g_register_image_fn, oh
 
 // PDF 桥失败/通道回执: 经 legado_pdf_callback (K 侧) 按 requestId 结算; requestId=0 表示
 // 通道级事件 (重注册结算全部在途)。
-static void NotifyPdfRequestFailed(long long request_id, long long gen) {
-    if (g_pdf_callback == nullptr) return;
-    char payload[192];
+static void NotifyPdfRequestFailed(long long id, long long gen, const char *code) {
+    if (!g_pdf_callback) return;
+    char payload[256];
     snprintf(payload, sizeof(payload),
-             "{\"ok\":false,\"error\":\"PDF 请求通道已退休或未送达\",\"requestGen\":%lld}", gen);
-    g_pdf_callback(request_id, payload, nullptr, 0);
+        R"({"ok":false,"code":"%s","error":"PDF投递失败","requestGen":%lld})",
+        code, gen);
+    g_pdf_callback(id, payload, nullptr, 0);
 }
 
 static void NotifyPdfChannelClosed(int64_t old_gen) {
@@ -1499,27 +1341,7 @@ static void NotifyPdfChannelClosed(int64_t old_gen) {
 // 带源代次的 PDF 投递: 只有本次请求所属注册代次仍持有源对象才投; 旧源请求在该请求上
 // 直接失败回执, 不会投到新注册通道。PDF 请求面纯 JSON。
 extern "C" void ohos_pdf_dispatch_gen(const char *json, int64_t gen, int64_t request_id) {
-    if (json == nullptr) return;
-    TsfnEntry *entry = AcquireEntry(g_pdf_entries, gen);
-    if (entry == nullptr) {
-        if (request_id > 0) NotifyPdfRequestFailed(request_id, gen);
-        return;
-    }
-    size_t len = strlen(json) + 1;
-    char *dup = (char *) malloc(len);
-    napi_status status = napi_closing;
-    DispatchPayload *payload = nullptr;
-    if (dup != nullptr) {
-        memcpy(dup, json, len);
-        payload = new DispatchPayload{dup, request_id, gen};
-        status = napi_call_threadsafe_function(entry->tsfn, payload, napi_tsfn_nonblocking);
-        if (status != napi_ok) {
-            free(dup);
-            delete payload;
-        }
-    }
-    if (status != napi_ok && request_id > 0) NotifyPdfRequestFailed(request_id, gen);
-    napi_release_threadsafe_function(entry->tsfn, napi_tsfn_release);
+    DispatchGen(g_pdf_entries, json, gen, request_id, NotifyPdfRequestFailed);
 }
 
 static void PdfCallJs(napi_env env, napi_value js_cb, void *context, void *data) {
@@ -1696,6 +1518,19 @@ static napi_value TtsEvent(napi_env env, napi_callback_info info) {
     napi_value ret;
     napi_get_undefined(env, &ret);
     return ret;
+}
+
+static napi_value SetPreferencesForeground(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg, result;
+    bool active;
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok ||
+        argc != 1 || napi_get_value_bool(env, arg, &active) != napi_ok) {
+        napi_throw_type_error(env, "E_ARGUMENT", "Expected a foreground flag");
+        return nullptr;
+    }
+    napi_get_boolean(env, legado_preferences_foreground(active ? 1 : 0) != 0, &result);
+    return result;
 }
 
 // napi 包装: platformEvent(event: string): void
@@ -2027,19 +1862,19 @@ REGISTER_TSFN_CALLBACK(OpenUrl, OpenUrlCallJs, g_open_url_tsfn, g_register_open_
 
 // ============ FilePicker tsfn 接线 (KP8+ 新增, 同 Image/Crypto 模式: tsfn 发请求 + @CName 回调返回结果) ============
 // 设计与 Image/Crypto 完全一致:
-// - KMP 通过 OhosNativeBridge.invokeFilePickerSync 发 pickDocuments/pickDocumentContent 请求
+// - KMP 通过 OhosNativeBridge.invokeFilePickerSync 发 pickDocuments/copyDocumentTo 请求
 // - 请求经 C++ ohos_file_picker_dispatch → napi_call_threadsafe_function → ArkTS 主线程回调
 // - ArkTS FilePickerBridgeHandler 调 @ohos.file.picker.DocumentViewPicker / @ohos.file.fs 执行真实操作
 // - 完成后通过 filePickerCallback(requestId, resultJson) (napi → @CName) 回送结果给 Kotlin
 
-// filePicker 通道失效 (请求未能投递到 ArkTS): 以 requestId=0 回传, Kotlin 侧
-// OhosNativeBridge.onFilePickerResult(0, ...) 用失败结果结束该通道上全部等待。
-static void NotifyFilePickerRequestFailed(long long id, long long gen) {
-    if (g_file_picker_callback == nullptr) return;
-    char payload[128];
+// 保留 channelClosed 标识，清理请求失败后仍可补发。
+static void NotifyFilePickerRequestFailed(long long id, long long gen, const char *code) {
+    if (!g_file_picker_callback) return;
+    char payload[256];
     snprintf(payload, sizeof(payload),
-             "{\"ok\":false,\"channelClosed\":true,\"pendingIds\":[%lld],\"gen\":%lld}", id, gen);
-    g_file_picker_callback(0, payload);
+        R"({"ok":false,"code":"%s","error":"文件选择投递失败","requestGen":%lld,"channelClosed":true})",
+        code, gen);
+    g_file_picker_callback(id, payload);
 }
 
 static void NotifyFilePickerChannelClosed(int64_t old_gen) {
@@ -2053,27 +1888,7 @@ static void NotifyFilePickerChannelClosed(int64_t old_gen) {
 
 // 带源代次的文件选择投递: 旧源请求直接按该请求结束, 不投到新注册 TSFN。
 extern "C" void ohos_file_picker_dispatch_gen(const char *json, int64_t gen, int64_t request_id) {
-    if (json == nullptr) return;
-    TsfnEntry *entry = AcquireEntry(g_file_picker_entries, gen);
-    if (entry == nullptr) {
-        if (request_id > 0) NotifyFilePickerRequestFailed(request_id, gen);
-        return;
-    }
-    size_t len = strlen(json) + 1;
-    char *dup = (char *) malloc(len);
-    napi_status status = napi_closing;
-    DispatchPayload *payload = nullptr;
-    if (dup != nullptr) {
-        memcpy(dup, json, len);
-        payload = new DispatchPayload{dup, request_id, gen};
-        status = napi_call_threadsafe_function(entry->tsfn, payload, napi_tsfn_nonblocking);
-        if (status != napi_ok) {
-            free(dup);
-            delete payload;
-        }
-    }
-    if (status != napi_ok && request_id > 0) NotifyFilePickerRequestFailed(request_id, gen);
-    napi_release_threadsafe_function(entry->tsfn, napi_tsfn_release);
+    DispatchGen(g_file_picker_entries, json, gen, request_id, NotifyFilePickerRequestFailed);
 }
 
 // tsfn call-js 回调: 在 ArkTS 主线程执行, 把 data (JSON 串) 包成 napi string 后调用 ArkTS 回调
@@ -2107,7 +1922,7 @@ static napi_value InvalidateFilePickerSource(napi_env env, napi_callback_info /*
 }
 
 // napi 包装: filePickerCallback(requestId: number, result: string): void
-// ArkTS → Kotlin filePicker 操作结果回调 (pickDocuments/pickDocumentContent 完成后调用)
+// ArkTS → Kotlin filePicker 操作结果回调 (pickDocuments/copyDocumentTo 完成后调用)
 static napi_value FilePickerCallback(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2] = {nullptr};
@@ -2425,11 +2240,13 @@ REGISTER_TSFN_CALLBACK(Keyboard, KeyboardCallJs, g_keyboard_tsfn, g_register_key
 // PermissionBridgeHandler 调 @ohos.abilityAccessCtrl → permissionCallback 回送结果。
 
 // 权限通道失效: 只结束这次投递失败的请求 (无请求时空集)。
-static void NotifyPermissionRequestFailed(long long id, long long gen) {
-    if (g_permission_callback == nullptr) return;
-    char payload[128];
-    snprintf(payload, sizeof(payload), "{\"ok\":false,\"pendingIds\":[%lld],\"gen\":%lld}", id, gen);
-    g_permission_callback(0, payload);
+static void NotifyPermissionRequestFailed(long long id, long long gen, const char *code) {
+    if (!g_permission_callback) return;
+    char payload[256];
+    snprintf(payload, sizeof(payload),
+        R"({"ok":false,"code":"%s","error":"权限投递失败","requestGen":%lld})",
+        code, gen);
+    g_permission_callback(id, payload);
 }
 
 static void NotifyPermissionChannelClosed(int64_t old_gen) {
@@ -2442,56 +2259,12 @@ static void NotifyPermissionChannelClosed(int64_t old_gen) {
 
 // 带源代次的权限投递: 旧源请求按该请求结束, 不投到新注册 TSFN。
 extern "C" void ohos_permission_dispatch_gen(const char *json, int64_t gen, int64_t request_id) {
-    if (json == nullptr) return;
-    TsfnEntry *entry = AcquireEntry(g_permission_entries, gen);
-    if (entry == nullptr) {
-        if (request_id > 0) NotifyPermissionRequestFailed(request_id, gen);
-        return;
-    }
-    size_t len = strlen(json) + 1;
-    char *dup = (char *) malloc(len);
-    napi_status status = napi_closing;
-    DispatchPayload *payload = nullptr;
-    if (dup != nullptr) {
-        memcpy(dup, json, len);
-        payload = new DispatchPayload{dup, request_id, gen};
-        status = napi_call_threadsafe_function(entry->tsfn, payload, napi_tsfn_nonblocking);
-        if (status != napi_ok) {
-            free(dup);
-            delete payload;
-        }
-    }
-    if (status != napi_ok && request_id > 0) NotifyPermissionRequestFailed(request_id, gen);
-    napi_release_threadsafe_function(entry->tsfn, napi_tsfn_release);
+    DispatchGen(g_permission_entries, json, gen, request_id, NotifyPermissionRequestFailed);
 }
 
 // tsfn call-js 回调: 在 ArkTS 主线程执行, 把 data (JSON 串) 包成 napi string 后调用 ArkTS 回调
 static void PermissionCallJs(napi_env env, napi_value js_cb, void *context, void *data) {
-    if (data == nullptr) return;
-    DispatchPayload *payload = static_cast<DispatchPayload *>(data);
-    char *json = payload->json;
-    TsfnEntry *entry = static_cast<TsfnEntry *>(context);
-    if (!IsEntryLive("Permission", entry)) {
-        // 旧源已退休: 不再启动过期权限输入
-        NotifyPermissionRequestFailed(payload->request_id, payload->gen);
-        free(json);
-        delete payload;
-        return;
-    }
-    if (js_cb == nullptr || env == nullptr) {
-        // tsfn 已 abort: 回调不再投递, 只释放队列里的数据
-        NotifyPermissionRequestFailed(payload->request_id, payload->gen);
-        free(json);
-        delete payload;
-        return;
-    }
-    napi_value json_arg;
-    napi_create_string_utf8(env, json, NAPI_AUTO_LENGTH, &json_arg);
-    napi_value undef;
-    napi_get_undefined(env, &undef);
-    napi_call_function(env, undef, js_cb, 1, &json_arg, nullptr);
-    free(json);
-    delete payload;
+    DispatchGenCallJsCommon(env, js_cb, context, data, "Permission", NotifyPermissionRequestFailed);
 }
 
 // napi 包装: registerPermissionCallback(callback: (json: string) => void): void
@@ -2558,14 +2331,9 @@ static napi_value HandleLaunchRequest(napi_env env, napi_callback_info info) {
 // ArkTS → Kotlin 同步调用: 运行时从 composeResources 直读模板 + js/css 内联成完整 viewer HTML,
 // 供 WebviewController.loadData 加载 (零拷贝零重复, 无平台端资源副本)。
 static napi_value BuildMarkdownViewerHtml(napi_env env, napi_callback_info info) {
-    const char *result = "";  // 兜底空串 (so 未加载/读取失败, ArkTS 侧跳过 loadData)
-    if (load_legado_shared() && g_build_markdown_viewer != nullptr) {
-        result = g_build_markdown_viewer();
-    }
-
-    napi_value ret;
-    napi_create_string_utf8(env, result, NAPI_AUTO_LENGTH, &ret);
-    return ret;
+    const char* result = load_legado_shared() && g_free_string && g_build_markdown_viewer
+        ? g_build_markdown_viewer() : nullptr;
+    return CopyKotlinString(env, result, "");
 }
 
 // napi module 初始化: 注册所有方法
@@ -2618,6 +2386,7 @@ androidx_compose_ui_arkui_init(env, exports
         // TTS ArkTS → Kotlin 回调 (KP8+ 新增, 同 Image/Media 模式)
         {"ttsEvent", nullptr, TtsEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
             // 统一平台事件 (应用生命周期等, ArkTS → Kotlin 单向推送, 同 mediaEvent 模式)
+            {"setPreferencesForeground", nullptr, SetPreferencesForeground, nullptr, nullptr, nullptr, napi_default, nullptr},
             {"platformEvent", nullptr, PlatformEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
         // Crypto tsfn 回调注册 + ArkTS → Kotlin 回调 (KP8+ 新增, 同 Image 模式)
         {"registerCryptoCallback", nullptr, RegisterCryptoCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -2661,7 +2430,11 @@ androidx_compose_ui_arkui_init(env, exports
             // 外部启动请求投递 (ArkTS → Kotlin 同步推送, 文件关联/其他 deep link)
             {"handleLaunchRequest", nullptr, HandleLaunchRequest, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
-    napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+    if (napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc) != napi_ok ||
+        legado_async::Register(env, exports) != napi_ok) {
+        napi_throw_error(env, "E_REGISTER", "Failed to register Legado NAPI methods");
+        return nullptr;
+    }
     return exports;
 }
 EXTERN_C_END

@@ -197,7 +197,14 @@ object OhosReaderPlatformProvider : ReaderPlatformProvider {
                 Toasters.get().toast("图片保存失败")
                 return@launch
             }
-            val saved = saveImageToAlbum(imageExtension(bytes, src).removePrefix("."), bytes)
+            val saved = try {
+                saveImageToAlbum(imageExtension(bytes, src).removePrefix("."), bytes)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                io.legado.app.constant.AppLog.put("保存图片到相册失败", e)
+                false
+            }
             Toasters.get().toast(if (saved) "已保存到相册" else "图片保存失败")
         }
     }

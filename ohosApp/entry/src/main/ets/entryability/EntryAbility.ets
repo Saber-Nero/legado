@@ -4,8 +4,7 @@ import type Want from '@ohos.app.ability.Want';
 import type { Configuration } from '@ohos.app.ability.Configuration';
 import ConfigurationConstant from '@ohos.app.ability.ConfigurationConstant';
 import { bundleManager } from '@kit.AbilityKit';
-import { util } from '@kit.ArkTS';
-import fs from '@ohos.file.fs';
+import { reportSystemCrash } from '../bridge/SystemCrashBridge';
 import type window from '@ohos.window';
 import display from '@ohos.display';
 import notificationManager from '@ohos.notificationManager';
@@ -43,7 +42,7 @@ import { handleMarkdownRequest } from '../bridge/MarkdownBridgeHandler';
 // KP8+ System 桥接处理器 (ArkTS 侧 promptAction.showToast + context.startAbility 真实实现)
 import { initSystemBridge, handleShowToast, handleOpenUrl } from '../bridge/SystemBridgeHandler';
 import { handleBatteryRequest } from '../bridge/BatteryBridgeHandler';
-import { initPlatformEvent, emitAppLifecycle, emitColorMode, emitDialogResult, emitPlatformEvent, NotificationActionEvent } from '../bridge/PlatformEventBridge';
+import { initPlatformEvent, emitAppLifecycle, emitColorMode, emitDialogResult, emitPlatformEvent, MemoryLevelEvent, NotificationActionEvent } from '../bridge/PlatformEventBridge';
 import { initShareBridge, handleShareRequest } from '../bridge/SystemShareBridgeHandler';
 import { pendingDialogRequestIds, handleDialogRequest } from '../bridge/SysDialogBridgeHandler';
 import { installSystemEventSources } from '../bridge/SystemEventSources';
@@ -492,94 +491,6 @@ function installSystemCrashWatcher(): void {
   }
 }
 
-/**
- * 把一条系统崩溃事件的现场落盘。
- *
- * 系统给的 params 含 crash_type / exception / threads (仅 NativeCrash 有全量线程栈) /
- * hilog 等, 整体序列化后落盘 (逐字段取值会在字段缺失时丢掉整条事件); 另把
- * `external_log` 指向的**故障日志文件内容**读进来 —— 那是真正能定位的那份。
- * 读失败只记路径, 不让读取失败弄丢整条事件。
- */
-function reportSystemCrash(info: hiAppEvent.AppEventInfo): void {
-  try {
-    // hiAppEvent 的 params 声明为 object (SDK 类型即 object), ArkTS 严格模式不允许
-    // 直接当成 Record 用; 这里按运行时对象取用, 缺失字段一律按 undefined 处理。
-    const params: Record<string, Object> = info.params as Record<string, Object>;
-    const lines: string[] = [];
-    lines.push('system_crash_params=' + JSON.stringify(params));
-    const externalLog = params['external_log'];
-    if (externalLog !== undefined && externalLog !== null) {
-      const paths = externalLog as string[];
-      for (let i = 0; i < paths.length; i++) {
-        const filePath = String(paths[i]);
-        lines.push('fault_log_path=' + filePath);
-        const content = readFaultLog(filePath);
-        if (content !== null) {
-          lines.push('fault_log_content:');
-          lines.push(content);
-          // 现场已随本应用崩溃日志落盘: 删掉系统侧故障日志释放配额 (官方要求处理完及时删除,
-          // 超出上限后系统不再写新日志, 之后的崩溃现场会丢)
-          deleteFaultLog(filePath);
-        }
-      }
-    }
-    reportHostException('ohos-system-crash', lines.join('\n'));
-  } catch (e) {
-    console.error('[Legado] reportSystemCrash failed: ' + JSON.stringify(e));
-  }
-}
-
-/**
- * 读系统故障日志文件内容; 读不到返回 null (只保留路径, 不让读取失败弄丢整条事件)。
- *
- * 文件在系统故障日志目录下, 属应用可读范围。读成功后由调用方删除该文件 (内容已进本应用
- * 崩溃日志, 系统侧配额需要释放); 读失败时不删, 保留路径供事后取件。
- */
-function readFaultLog(path: string): string | null {
-  try {
-    const stat = fs.statSync(path);
-    // 只读文本形态的日志; 超出合理长度只取头部 (避免把崩溃日志目录涨爆)
-    const size = Math.min(stat.size, FAULT_LOG_MAX_BYTES);
-    const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
-    try {
-      const buffer = new ArrayBuffer(size);
-      const readLen = fs.readSync(file.fd, buffer);
-      const decoder = util.TextDecoder.create('utf-8');
-      return decoder.decodeToString(new Uint8Array(buffer, 0, readLen));
-    } finally {
-      fs.closeSync(file);
-    }
-  } catch (e) {
-    console.error('[Legado] readFaultLog failed: ' + JSON.stringify(e));
-    return null;
-  }
-}
-
-/**
- * 删除系统侧故障日志文件, 释放系统配额。
- *
- * 只在其内容已落进本应用崩溃日志后调用; 删失败只记日志 (现场仍在记录里)。
- */
-function deleteFaultLog(path: string): void {
-  try {
-    fs.unlinkSync(path);
-  } catch (e) {
-    console.error('[Legado] deleteFaultLog failed: ' + JSON.stringify(e));
-  }
-}
-
-/** 单个故障日志最多落盘的字节数 (与系统侧 5M 上限无关, 只避免崩溃日志目录膨胀)。 */
-const FAULT_LOG_MAX_BYTES: number = 1024 * 1024;
-
-/** 把异常现场交给 KMP 落盘; 失败只打日志 (崩溃路径上不能再抛)。 */
-function reportHostException(kind: string, detail: string): void {
-  try {
-    legado.reportHostException(kind, detail);
-  } catch (e) {
-    console.error('[Legado] reportHostException failed: ' + JSON.stringify(e));
-  }
-}
-
 export default class EntryAbility extends UIAbility {
   // 对话框源资格: 注册返回真实代次; JS 后置阶段仍须拒绝旧源 showDialog
   private dialogMinGen: number = 0;
@@ -808,7 +719,7 @@ export default class EntryAbility extends UIAbility {
     // C++ 侧 (legado_napi.cpp RegisterFilePickerCallback) 创建 napi_threadsafe_function 包装此回调,
     // 并通过 @CName legado_register_file_picker_fn 把 dispatch 函数指针
     // 注入 Kotlin OhosNativeBridge.filePickerTsfn。此后 KMP 业务侧 OhosFilePicker.pickDocuments /
-    // pickDocumentContent → OhosNativeBridge.invokeFilePickerSync 调用时, JSON 请求跨线程 dispatch
+    // copyDocumentTo → OhosNativeBridge.invokeFilePickerSync 调用时, JSON 请求跨线程 dispatch
     // 到此回调, 由 ArkTS FilePickerBridgeHandler 调 @ohos.file.picker.DocumentViewPicker 选文件 /
     // @ohos.file.fs 读内容, 完成后调 legado.filePickerCallback(requestId, resultJson) 回送结果
     // 唤醒 KMP 侧 CompletableDeferred。未注册时 KMP 侧降级返回 null (见 OhosFilePicker.ohos.kt)。
@@ -1365,6 +1276,9 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     console.info('[Legado] EntryAbility.onWindowStageDestroy');
+    if (!legado.setPreferencesForeground(false)) {
+      console.warn('[Legado] onWindowStageDestroy preference state not confirmed');
+    }
     // 窗口销毁: 立即撤销 C++ 三个当前源资格, 并让 JS 后置 showDialog 拒绝旧源
     this.dialogMinGen = this.dialogMaxGen + 1;
     legado.invalidateAllSources();
@@ -1437,15 +1351,26 @@ export default class EntryAbility extends UIAbility {
    */
   onDestroy(): void {
     console.info('[Legado] EntryAbility.onDestroy');
+    if (!legado.setPreferencesForeground(false)) {
+      console.warn('[Legado] onDestroy preference state not confirmed');
+    }
     notifyAbilityDestroyed();
   }
 
   onForeground(): void {
     console.info('[Legado] EntryAbility.onForeground');
+    if (!legado.setPreferencesForeground(true)) {
+      console.warn('[Legado] onForeground preference state not confirmed');
+    }
     // 应用回到前台 → Kotlin OhosAppLifecycle (阅读页 onEnter 挂的监听器调 ReaderScreenModel.onResume:
     // 开始阅读计时 + web 进度恢复, 对齐 iOS UIApplicationWillEnterForegroundNotification)。
     // 事件仅在前台切换时触发一次, 无重复; 阅读页未挂监听时 Kotlin 侧无操作。
     emitAppLifecycle('onForeground');
+  }
+
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    const payload: MemoryLevelEvent = { type: 'memoryLevel', level };
+    emitPlatformEvent(payload);
   }
 
   onBackground(): void {
@@ -1453,6 +1378,9 @@ export default class EntryAbility extends UIAbility {
     // 应用退到后台 → Kotlin OhosAppLifecycle (阅读页监听器调 ReaderScreenModel.onPause:
     // 计时结束 + 落库上传 + 取消预下载, 对齐 iOS UIApplicationDidEnterBackgroundNotification)。
     emitAppLifecycle('onBackground');
+    if (!legado.setPreferencesForeground(false)) {
+      console.warn('[Legado] onBackground preference state not confirmed');
+    }
     // 进后台正是保活要紧的时刻: 按系统真实状态自检一次长时任务是否还在
     // (系统可能在没有任何回调的情况下挂起/取消; 取消回调只回传部分原因)
     verifyWorkTasks(this.context).catch((e: Error): void => {

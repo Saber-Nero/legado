@@ -8,6 +8,7 @@ import io.legado.app.help.writeBytesAtomically
 import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.isAtomicWriteTempName
 import io.legado.app.utils.systemCurrentTimeMillis
+import kotlin.concurrent.Volatile
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -36,7 +37,7 @@ import kotlinx.coroutines.sync.withLock
  * `persistent=true` 时磁盘层路由到封面持久区 (bookCoverCacheDir 下 image_cache_p 子目录,
  * 子目录隔离避免误触同目录 Coil MultiDiskCache 持久区的 journal 与 prune 清理; 系统清缓存
  * 清不掉, 对齐 Coil 端 #covers 持久区语义; 目录取不到时回退临时目录, 文件名加 "p"
- * 后缀防同名互覆); 内存层共享。默认 false, 既有调用点行为不变。
+ * 后缀防同名互覆); 内存层共享预算，键按分区隔离，临时区命中不会跳过持久区写入。
  */
 internal object ImageBytesCache {
 
@@ -57,15 +58,32 @@ internal object ImageBytesCache {
 
     private val mutex = Mutex()
 
-    /**
-     * 进程内字节表: 按条数上限的统一 LRU ([MAX_MEMORY_ENTRIES])。
-     * 磁盘回填与写入都走同一个入口, 磁盘命中逐页回填不会突破上限。
-     */
-    private val memory = CommonLruCache<String, ByteArray>(MAX_MEMORY_ENTRIES)
+    private class Memory(private val budget: Int? = null) {
+        // 按至少 1/32 预算计费，保留原有条数上限。未指定预算的平台继续只按条数计。
+        private val minWeight = budget?.let { (it - 1) / MAX_MEMORY_ENTRIES + 1 }
+        val cache = CommonLruCache<String, ByteArray>(budget ?: MAX_MEMORY_ENTRIES) { _, data ->
+            if (minWeight == null) 1 else maxOf(minWeight, data.size)
+        }
 
-    /** 书源维度 key (origin 为空时与旧版格式一致, 无源缓存不受维度改动影响)。 */
-    private fun cacheKey(url: String, origin: String?, isCover: Boolean): String =
-        if (origin.isNullOrEmpty()) "$url\u0000$isCover" else "$url\u0000$origin\u0000$isCover"
+        fun put(key: String, data: ByteArray) {
+            // 超预算的单张图片只落盘，不把其它图片全部挤出。
+            if (budget != null && data.size > budget) cache.remove(key) else cache.put(key, data)
+        }
+    }
+
+    @Volatile
+    private var memory = Memory()
+
+    /** 在首个图片请求之前由平台初始化。 */
+    internal fun configureMemoryBudget(bytes: Int) {
+        require(bytes > 0)
+        memory = Memory(bytes)
+    }
+
+    internal fun trimMemory() = memory.cache.trimToSize(0)
+
+    private fun cacheKey(url: String, origin: String?, isCover: Boolean, persistent: Boolean): String =
+        "$url\u0000${origin.orEmpty()}\u0000$isCover\u0000$persistent"
 
     private fun diskFileName(url: String, origin: String?, isCover: Boolean, persistent: Boolean): String {
         val key = if (origin.isNullOrEmpty()) url else "$origin\u0000$url"
@@ -100,9 +118,9 @@ internal object ImageBytesCache {
         isCover: Boolean,
         persistent: Boolean = false,
     ): ByteArray? {
-        val k = cacheKey(url, origin, isCover)
+        val k = cacheKey(url, origin, isCover, persistent)
         // 命中即刷新访问序
-        memory[k]?.let { return it }
+        memory.cache[k]?.let { return it }
         val path = FileUtilsCommon.getPath(diskDir(persistent), diskFileName(url, origin, isCover, persistent))
         val bytes = FileUtilsCommon.readBytes(path)?.takeIf { it.isNotEmpty() } ?: return null
         // 磁盘回填与写入同走一个限额入口
@@ -118,7 +136,7 @@ internal object ImageBytesCache {
         persistent: Boolean = false,
     ) {
         if (bytes.isEmpty()) return
-        val k = cacheKey(url, origin, isCover)
+        val k = cacheKey(url, origin, isCover, persistent)
         memory.put(k, bytes)
         val dir = diskDir(persistent)
         if (!FileUtilsCommon.createFolderIfNotExist(dir)) return

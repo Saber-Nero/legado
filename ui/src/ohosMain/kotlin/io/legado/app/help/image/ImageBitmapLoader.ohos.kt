@@ -3,6 +3,8 @@ package io.legado.app.help.image
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import io.legado.app.data.entities.Book
+import io.legado.app.constant.DebugTrace
+import io.legado.app.utils.systemNanoTime
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.coroutine.IoDispatcher
@@ -17,6 +19,7 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Color
 import org.jetbrains.skia.Data
 import org.jetbrains.skia.Surface
+import org.jetbrains.skia.impl.use
 import org.jetbrains.skia.svg.SVGDOM
 import org.jetbrains.skia.svg.SVGLengthContext
 
@@ -114,38 +117,41 @@ actual class ImageBitmapLoader actual constructor() {
         persistent: Boolean,
     ): ImageBitmap? =
         withContext(IoDispatcher) {
-            // data: URI 早返回: 内联 svg/图片直接解析内容, 不走网络/文件加载 (简介图等)
-            if (url.startsWith("data:")) {
-                val bytes = parseDataUriBytes(url) ?: return@withContext null
-                val maxDim = maxOf(widthPx, heightPx)
-                // 键只带实际解码约束 (长边上限): 解码路径只按 [maxDim] 降采样, 宽高分开入键会让
-                // 同一张图按不同宽高组合各存一份, 同源尺寸微变全部失去复用能力
-                val key = if (useBitmapCache) {
-                    DecodedBitmapCache.cacheKey(
-                        url,
-                        bookSource?.bookSourceUrl,
-                        isCover,
-                        maxDim,
-                        0
-                    )
-                } else null
-                val cached = key?.let { DecodedBitmapCache.get(it) }
-                if (cached != null) return@withContext cached
-                val bitmap = decodeBytesSampled(bytes, maxDim) ?: decodeSvgFallback(bytes, maxDim)
-                if (bitmap != null && key != null) DecodedBitmapCache.put(key, bitmap)
-                return@withContext bitmap
-            }
-            val bytes = ohosLoadImageBytes(url, book, bookSource, isCover, useBitmapCache, persistent)
-                ?: return@withContext null
-            val maxDim = maxOf(widthPx, heightPx)
+            val started = DebugTrace.start()
+            val maxDim = maxOf(widthPx, heightPx).coerceAtLeast(0)
             val key = if (useBitmapCache) {
-                // 同上: 只按实际解码约束 (长边上限) 入键
-                DecodedBitmapCache.cacheKey(url, bookSource?.bookSourceUrl, isCover, maxDim, 0)
+                // 包内同名条目按书隔离。封面持久区与临时区分别取字节，不能跨区短路持久化。
+                val identity = if (url.startsWith("cbz://") && book != null) {
+                    pageImageKey(book.bookUrl, url)
+                } else url
+                DecodedBitmapCache.cacheKey(identity, bookSource?.bookSourceUrl, isCover, maxDim, 0) +
+                    if (isCover && !persistent) "\u0000temporary" else ""
             } else null
-            val cached = key?.let { DecodedBitmapCache.get(it) }
-            if (cached != null) return@withContext cached
+            // 命中时避免 data URI 解码、CBZ 整包读取、本地 IO 和网络解密。
+            key?.let { DecodedBitmapCache.get(it) }?.let {
+                DebugTrace.elapsed(started) { "image stage=bitmap_hit cover=$isCover dim=$maxDim" }
+                return@withContext it
+            }
+            val fetchStarted = systemNanoTime()
+            val bytes = ohosLoadImageBytes(url, book, bookSource, isCover, useBitmapCache, persistent)
+                ?: run {
+                    DebugTrace.elapsed(started) { "image stage=bytes_failed cover=$isCover dim=$maxDim" }
+                    return@withContext null
+                }
+            val fetchUs = (systemNanoTime() - fetchStarted) / 1000
+            // 取字节期间可能已有另一个请求完成。
+            key?.let { DecodedBitmapCache.get(it) }?.let {
+                DebugTrace.elapsed(started) { "image stage=bitmap_race_hit cover=$isCover dim=$maxDim bytes=${bytes.size} fetchUs=$fetchUs" }
+                return@withContext it
+            }
+            val decodeStarted = systemNanoTime()
             val bitmap = decodeBytesSampled(bytes, maxDim) ?: decodeSvgFallback(bytes, maxDim)
+            val decodeUs = (systemNanoTime() - decodeStarted) / 1000
             if (bitmap != null && key != null) DecodedBitmapCache.put(key, bitmap)
+            DebugTrace.elapsed(started) {
+                "image stage=" + (if (bitmap == null) "decode_failed" else "decoded") +
+                    " cover=$isCover dim=$maxDim bytes=${bytes.size} fetchUs=$fetchUs decodeUs=$decodeUs"
+            }
             bitmap
         }
 
@@ -160,14 +166,9 @@ actual class ImageBitmapLoader actual constructor() {
         }
 }
 
-/**
- * 带目标长边上限解码 (鸿蒙版, 与 iOS 端 [decodeBytesSampled] 同实现)。
- *
- * CPF 融合渲染的解码门面无解码前采样参数, 故同 iOS: 全量解码后按 Canvas 缩放
- * (省常驻内存与绘制带宽, 解码峰值内存不变)。缩放失败 (CPF 桥未接 raster Canvas)
- * 由 [downscaled] 内部 runCatching 退回全尺寸位图, 即改动前的行为。
- */
+/** 优先让 ImageKit 按目标长边解码，不支持的格式或尺寸沿用 CPF + Canvas。 */
 actual fun decodeBytesSampled(bytes: ByteArray, maxDim: Int): ImageBitmap? {
+    runCatching { decodeOhosThumbnail(bytes, maxDim) }.getOrNull()?.let { return it }
     val bitmap = ohosDecodeImageBytes(bytes) ?: return null
     return if (maxDim > 0) bitmap.downscaled(maxDim) else bitmap
 }
@@ -276,7 +277,7 @@ internal suspend fun ohosDownloadImageBytes(
 internal fun ohosDecodeImageBytes(bytes: ByteArray): ImageBitmap? {
     if (bytes.isEmpty()) return null
     return runCatching {
-        org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap()
+        org.jetbrains.skia.Image.makeFromEncoded(bytes).use { it.toComposeImageBitmap() }
     }.getOrNull()
 }
 

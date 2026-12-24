@@ -1346,7 +1346,7 @@ function readForegroundCookie(url: string): string {
  * `runJavaScript`: 执行 JS 并把返回值经 callback 回送 `{ ok:true, result:"<JS返回值>" }`。
  *
  * 必须异步回送: WebviewController.runJavaScript 只有回调/Promise 形态, 命令本身不返回结果;
- * Kotlin 侧 `OhosVisibleWebViewBridge.invokeSync("runJavaScript")` 阻塞等待该响应 (15s 超时)。
+ * Kotlin 侧挂起等待该响应，15s 超时。
  */
 function applyRunJavaScript(record: ForegroundWebRecord, instanceId: string, requestId: number, payloadJson: string, callback: WebControllerCallback): void {
   const p: ForegroundWebScriptPayload | undefined = parseScriptPayload(payloadJson);
@@ -1540,6 +1540,14 @@ function emitForegroundEvent(instanceId: string, result: ForegroundWebResult): v
   const cb: WebControllerCallback | undefined = record?.eventCallback;
   if (cb == null) {
     return;
+  }
+  if (record != null && (result.event === 'onPageFinished' || result.event === 'onUrlChanged' ||
+    result.event === 'onReceivedTitle')) {
+    result.canGoBack = queryCanGoBack(record).canGoBack;
+    if (result.event === 'onReceivedTitle') {
+      const url = currentForegroundUrl(record);
+      if (url.length > 0 && url !== 'about:blank') result.url = url;
+    }
   }
   result.instanceId = instanceId;
   try {

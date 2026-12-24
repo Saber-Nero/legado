@@ -32,7 +32,6 @@ import io.legado.app.ui.book.manga.config.MangaColorFilterConfig
 import io.legado.app.ui.book.manga.entities.MangaCellState
 import io.legado.app.ui.book.manga.mangaColorFilter
 import io.legado.app.utils.readAllAndClose
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -100,7 +99,7 @@ private suspend fun loadLocalMangaPage(
         }.getOrNull()
     }
     if (bytes == null || bytes.isEmpty()) return null
-    val decoded = withContext(Dispatchers.Default) { decodeImageAuto(bytes) } ?: return null
+    val decoded = withContext(mangaDecodeDispatcher) { decodeImageAuto(bytes) } ?: return null
     if (decoded is DecodedImageResult.Static) DecodedBitmapCache.put(key, decoded.bitmap)
     return decoded
 }

@@ -3,6 +3,9 @@ package io.legado.app.napi
 import io.legado.app.constant.AppLog
 import io.legado.app.web.utils.WebAssetSources
 import kotlin.concurrent.Volatile
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -23,7 +26,7 @@ import kotlinx.coroutines.runBlocking
  * 首次构建后缓存 (viewer 打开多次不重复读文件/拼接; 约 200KB 内存, 可忽略)。
  *
  * # 线程
- * 内部 runBlocking + 纯内存读取 (不涉及 tsfn), ArkTS 主线程同步调用安全。
+ * 异步桥传递请求协程上下文，同步入口仅供 Worker 使用。
  */
 object OhosMarkdownViewer {
 
@@ -36,31 +39,37 @@ object OhosMarkdownViewer {
      *
      * @return 完整 HTML 字符串 (内含 marked/hljs/github-markdown 亮暗主题); 读取失败返回空串
      */
-    fun buildHtml(): String {
+    fun buildHtml(): String = runBlocking { buildHtmlSuspending() }
+
+    suspend fun buildHtmlSuspending(): String {
         cachedHtml?.let { return it }
         val html = runCatching {
-            runBlocking {
-                val assets = WebAssetSources.get()
-                suspend fun read(path: String): String = assets.read(path).decodeToString()
-                val template = read("web/help/markdown_viewer.html")
-                template
-                    .replace(MARKED_PLACEHOLDER, escapeScript(read("web/help/js/marked.min.js")))
-                    .replace(
-                        HIGHLIGHT_PLACEHOLDER,
-                        escapeScript(read("web/help/js/highlight.min.js"))
-                    )
-                    .replace(
-                        CSS_LIGHT_PLACEHOLDER,
-                        read("web/help/css/github-markdown-light.min.css")
-                    )
-                    .replace(CSS_DARK_PLACEHOLDER, read("web/help/css/github-markdown-dark.css"))
-                    .replace(CSS_HLJS_PLACEHOLDER, read("web/help/css/highlight.min.css"))
+            val assets = WebAssetSources.get()
+            suspend fun read(path: String): String {
+                currentCoroutineContext().ensureActive()
+                return assets.read(path).decodeToString()
             }
+            val template = read("web/help/markdown_viewer.html")
+            template
+                .replace(MARKED_PLACEHOLDER, escapeScript(read("web/help/js/marked.min.js")))
+                .replace(
+                    HIGHLIGHT_PLACEHOLDER,
+                    escapeScript(read("web/help/js/highlight.min.js"))
+                )
+                .replace(
+                    CSS_LIGHT_PLACEHOLDER,
+                    read("web/help/css/github-markdown-light.min.css")
+                )
+                .replace(CSS_DARK_PLACEHOLDER, read("web/help/css/github-markdown-dark.css"))
+                .replace(CSS_HLJS_PLACEHOLDER, read("web/help/css/highlight.min.css"))
         }.getOrElse {
+            if (it is CancellationException) throw it
             AppLog.put("viewer html 构建失败", it, tag = "ohos-markdown-viewer")
             ""
         }
-        cachedHtml = html
+        // 资源尚未就绪时允许下次打开重试。
+        currentCoroutineContext().ensureActive()
+        if (html.isNotEmpty()) cachedHtml = html
         return html
     }
 

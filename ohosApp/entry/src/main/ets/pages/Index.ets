@@ -31,6 +31,7 @@ import {
 } from '../bridge/WebViewBridgeHandler';
 import {
   initMarkdownBridge,
+  handleMarkdownDisappear,
   handlePageBegin as handleMarkdownPageBegin,
   handlePageEnd as handleMarkdownPageEnd
 } from '../bridge/MarkdownBridgeHandler';
@@ -142,7 +143,7 @@ function LegadoVideoSurfaceBuilder(param: object) {
 // ===== Markdown 查看器 Web 组件 (interop builder) =====
 // K/N MarkdownContent 的 ArkUIView2(name="legadoMarkdownWeb") 混排到 Compose 层级时由 CPF 调用本
 // builder, 在 Compose 槽位内创建一个 Web 组件。页面内容不是 rawfile: 完整 viewer HTML 由 K/N
-// 运行时从 composeResources 直读模板 + marked/hljs/css 内联拼装 (legado.buildMarkdownViewerHtml),
+// 运行时从 composeResources 直读模板 + marked/hljs/css 内联拼装 (legado.buildMarkdownViewerHtmlAsync),
 // MarkdownBridgeHandler 在首个 onPageEnd 后 loadData 加载 (零拷贝零重复, 见 bridge/MarkdownBridgeHandler.ets)。
 // controller 为模块级单例, 与后台抓取 Web 实例相互独立。
 const markdownWebController: webview.WebviewController = new webview.WebviewController();
@@ -154,6 +155,9 @@ function LegadoMarkdownWebBuilder(param: object) {
     .height('100%')
     // 页面 body 透明 + 组件透明, 露出 Compose 侧对话框底色 (fillet), 亮暗主题由 CSS 切换
     .backgroundColor(Color.Transparent)
+    .onDisAppear((): void => {
+      handleMarkdownDisappear();
+    })
     .onPageBegin((): void => {
       handleMarkdownPageBegin();
     })

@@ -3,6 +3,10 @@ package io.legado.app.ui.book.manga.render
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.image.DecodedImageResult
+import kotlinx.coroutines.CoroutineDispatcher
+
+/** 本地漫画和平台手动解码共用线程限制，避免多页全尺寸位图同时展开。 */
+internal expect val mangaDecodeDispatcher: CoroutineDispatcher
 
 /**
  * 一页漫画的加载入口 (Skia 三端)。

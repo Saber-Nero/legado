@@ -13,11 +13,12 @@ if [[ ! "$limit" =~ ^[1-9][0-9]{0,3}$ ]]; then
 fi
 case "$action" in
     logs) filter='' ;;
-    perf) filter=" | grep -E '\[(PERF|STALL)\]'" ;;
+    startup) filter=" | grep -E '\[(APP|STARTUP)\]'" ;;
+    perf) filter=" | grep -E '\[(PERF|STARTUP|STALL)\]'" ;;
     read) filter=" | grep -E '\[(ACTION|READ|PERF|ERROR|STALL)\]'" ;;
     net) filter=" | grep -F '[NET]'" ;;
     crash|clear-logs|clear-crash) ;;
-    *) echo '用法: bash scripts/ohos-logs.sh {logs|perf|read|net|crash|clear-logs|clear-crash} [行数]' >&2; exit 2 ;;
+    *) echo '用法: bash scripts/ohos-logs.sh {logs|startup|perf|read|net|crash|clear-logs|clear-crash} [行数]' >&2; exit 2 ;;
 esac
 
 "$hdc" tconn "$device" >&2

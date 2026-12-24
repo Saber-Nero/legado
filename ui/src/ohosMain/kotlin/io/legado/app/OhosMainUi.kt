@@ -24,7 +24,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 internal object OhosMainUi : NativeMainUi {
-    var send: ((String) -> Unit)? = null
+    private const val COMMAND = 0
+    private const val TABS = 1
+    private const val SHELF = 2
+    var send: ((String, Int) -> Boolean)? = null
     var back: (() -> Boolean)? = null
     private var navigation: ((String) -> Unit)? = null
     private var shelf: ((String, String) -> Unit)? = null
@@ -47,7 +50,7 @@ internal object OhosMainUi : NativeMainUi {
         val pending = CompletableDeferred<String?>()
         scan = pending
         return try {
-            dispatch("scan")
+            if (!dispatch("scan", COMMAND)) return null
             pending.await()
         } finally {
             if (scan === pending) scan = null
@@ -94,7 +97,7 @@ internal object OhosMainUi : NativeMainUi {
                         }
                     }
                 }
-            }.toString())
+            }.toString(), TABS)
         }
         ArkUIView2(name = "legadoTabs", modifier = Modifier.fillMaxWidth().height(height.dp + safeBottom),
             background = Color.Transparent, interactive = true)
@@ -171,7 +174,7 @@ internal object OhosMainUi : NativeMainUi {
                     }
                 }.toString()
             }
-            send?.invoke(json)
+            send?.invoke(json, SHELF)
         }
         Column(modifier.fillMaxSize()) {
             BookshelfTopBarContainer(actions) {

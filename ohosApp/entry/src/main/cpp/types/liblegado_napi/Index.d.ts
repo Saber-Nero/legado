@@ -20,7 +20,7 @@
 // - importBookSource(json: string): number   导入书源 JSON 数组, 返回导入数量
 //
 // 宿主层异常落盘 (ArkTS → Kotlin 同步推送, 同 registerFileDir 模式):
-// - reportHostException(kind: string, detail: string): void
+// - reportHostException(kind: string, detail: string): boolean
 //                                           把 ArkTS errorManager 捕获的 JS_CRASH 现场交给 KMP 落盘
 //
 // 同步语义注意: 业务类函数内部用 runBlocking 转 suspend, 应在 TaskPool/Worker 中调用
@@ -28,10 +28,16 @@
 // CPF 渲染控制器接口 (与 @cpf-kmp-cmp/compose 的 libcompose_arkui_utils.so 声明结构一致)。
 // 本文件是 .d.ts, ArkTS 禁止 TS 文件 import .ets/.d.ets, 而 @cpf-kmp-cmp/compose 入口是 Index.d.ets,
 // 其 libcompose_arkui_utils.so 又只在该包自身 oh_modules 内可解析, 故就地声明同形接口 (结构类型兼容)。
+export interface LifecycleLimitHandle {
+  dispose(): void;
+}
+
 export interface ArkUIViewController {
   onPageShow(): void;
 
   onPageHide(): void;
+
+  acquireLifecycleLimit(maxState: 2 | 3): LifecycleLimitHandle;
 
   onSurfaceShow(): void;
 
@@ -41,8 +47,15 @@ export interface ArkUIViewController {
 
   setParentScrollBridge(scroller: Object): void;
 
+  setNestedScrollInterop(interop: object | undefined): void;
+
   /** 外层可滚动容器 onScrollFrameBegin 同步钩子, 返回 Compose 消费的 vp 偏移。 */
   consumeOuterScroll(offsetVp: number, sourceInt: number): number;
+}
+
+/** 异步桥接错误，code 列表见 INTEROP.md 第 5.4 节。 */
+export interface LegadoBridgeError extends Error {
+  code: string;
 }
 
 export interface LegadoNativeBridge {
@@ -56,8 +69,18 @@ export interface LegadoNativeBridge {
   formatPercentUs(value: number): string;
   isProvidersRegistered(): boolean;
   registerOhosProviders(): void;
+  setPreferencesForeground(active: boolean): boolean;
 
-  // ===== 业务类 (KP5 新增) =====
+  // 主线程使用以下 Promise 接口。空结果正常 resolve，失败以带 code 的 Error 拒绝。
+  // 仅接受原始 Promise。返回 true 表示已接受取消，等待原 Promise 以 E_CANCELLED 拒绝。
+  cancelAsync(task: Promise<string> | Promise<number>): boolean;
+  bookshelfListAsync(): Promise<string>;
+  searchBookAsync(query: string): Promise<string>;
+  loadChapterAsync(bookUrl: string, chapterIndex: number): Promise<string>;
+  chapterListAsync(bookUrl: string): Promise<string>;
+  importBookSourceAsync(json: string): Promise<number>;
+
+  // 同步兼容接口，仅供 Worker 使用。
   /**
    * 获取书架书籍列表。
    * @return JSON 数组字符串, 形如 [{"bookUrl":"...","name":"...","author":"...",...}, ...]
@@ -131,7 +154,7 @@ export interface LegadoNativeBridge {
    * @param kind   崩溃来源描述, 如 'ohos-system-crash'
    * @param detail 系统给的现场文本 (含全量线程栈与故障日志内容)
    */
-  reportHostException(kind: string, detail: string): void;
+  reportHostException(kind: string, detail: string): boolean;
 
   // ===== 屏幕尺寸注入 (ArkTS → Kotlin 同步推送, 同 FileDir 模式) =====
   /**
@@ -435,7 +458,7 @@ export interface LegadoNativeBridge {
    *
    * @param callback 接收 JSON 请求 `{ requestId, action, payload }`:
    *   - action='pickDocuments':     payload=`{ fileSuffixes: ['json', ...], allowsMultiple }` → 选文件, 回送 `{ ok, uris }` 或 `{ ok, cancelled: true }`
-   *   - action='pickDocumentContent': payload=`{ uri }` → 读字节, 回送 `{ ok, data: '<base64>' }`
+   *   - copyDocumentTo: `{ uri, destDir, destPath }`，saveImageToAlbum: `{ extension, srcPath, size }`
    */
   /** 注册文件选择回调; 返回本次真实注册代次 (ETS 队列据此同步建立源资格) */
   registerFilePickerCallback(callback: (json: string) => void): number;
@@ -447,14 +470,14 @@ export interface LegadoNativeBridge {
   /**
    * FilePicker 操作结果回调 (ArkTS → Kotlin)。
    *
-   * ArkTS 侧处理完 pickDocuments/pickDocumentContent 后, 通过此方法把结果 JSON
+   * ArkTS 侧处理完 pickDocuments/copyDocumentTo 后, 通过此方法把结果 JSON
    * 回送给 Kotlin, 唤醒 OhosNativeBridge.invokeFilePickerSync 中阻塞的 CompletableDeferred。
    *
    * @param requestId 请求 ID (与 invokeFilePickerSync 生成的 requestId 对应)
    * @param result 结果 JSON:
    *   - pickDocuments 成功: `{ ok: true, uris: ['<uri1>', '<uri2>', ...] }`
    *   - pickDocuments 用户取消: `{ ok: true, cancelled: true }`
-   *   - pickDocumentContent 成功: `{ ok: true, data: '<base64>' }`
+   *   - copyDocumentTo / saveImageToAlbum 成功: `{ ok: true }`
    *   - 失败: `{ ok: false, error: '<string>' }`
    */
   filePickerCallback(requestId: number, result: string): void;
@@ -651,6 +674,7 @@ export interface LegadoNativeBridge {
    * @return 完整 viewer HTML 字符串; 读取失败时为空串 (调用方跳过 loadData)
    */
   buildMarkdownViewerHtml(): string;
+  buildMarkdownViewerHtmlAsync(): Promise<string>;
 
   // ===== Battery tsfn 回调注册 + ArkTS → Kotlin 回调 (同 Crypto 模式) =====
 

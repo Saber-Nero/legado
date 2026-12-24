@@ -512,9 +512,10 @@ private object OhosFilePickerService : FilePickerService {
         // Result.getOrElse 的入参是 Throwable (失败原因), 不是成功值 —— 取成功值要用 getOrDefault。
         // 两类失败分开如实记录: 抛异常走原因, 正常返回 false 则是未授权/被图库拒绝
         val result = runCatching {
-            saveImageToAlbum(ext, bytes, parent = currentCoroutineContext()[Job])
+            saveImageToAlbum(ext, bytes)
         }
         val failure = result.exceptionOrNull()
+        if (failure is CancellationException) throw failure
         if (failure != null) {
             AppLog.put("保存图片到相册失败\n$suggestedName\n${failure.message}", failure)
             return false

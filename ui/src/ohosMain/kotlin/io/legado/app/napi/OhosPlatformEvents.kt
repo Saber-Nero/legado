@@ -6,6 +6,7 @@ import io.legado.app.constant.DebugTrace
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.NotificationId
 import io.legado.app.help.config.NativeSystemTheme
+import io.legado.app.help.image.OhosImageMemory
 import io.legado.app.help.media.AudioFocusChange
 import io.legado.app.help.media.PhoneCallState
 import io.legado.app.help.media.SystemMediaControl
@@ -101,6 +102,8 @@ internal object OhosPlatformEventChannel {
                 "onForeground" -> OhosAppLifecycle.dispatch(OhosLifecycleEvent.ON_FOREGROUND)
                 "onBackground" -> OhosAppLifecycle.dispatch(OhosLifecycleEvent.ON_BACKGROUND)
             }
+
+            "memoryLevel" -> OhosImageMemory.onMemoryLevel(payload.level)
 
             "colorMode" -> NativeSystemTheme.update(payload.isDark)
 
@@ -213,6 +216,7 @@ internal data class OhosPlatformEventPayload(
     val notificationId: Int = 0,
     val action: String? = null,
     val reason: Int = 0,
+    val level: Int = -1,
     // 视频画面面就绪/画中画事件: 真实 surfaceId 与逻辑播放面 owner (事件归属)
     val surfaceId: String? = null,
     // 视频画中画生命周期 (type=videoPipState): 另带在窗标志与终态/失败提示

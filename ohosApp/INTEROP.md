@@ -1,5 +1,7 @@
 # Legado KMP × 鸿蒙 ArkTS 互操作方案
 
+[鸿蒙端优化跟踪](OPTIMIZATION.md) · 各轮进度、图片缓存参数、真机验收和后续清单。
+
 ## 1. 背景与目标
 
 Legado 项目的 KMP 全平台化任务需要让 CPF `ohosArm64` target 复用共享模块中的共享业务代码 (
@@ -58,11 +60,12 @@ ArkTS 通过 NAPI 获取 `liblegado_shared.so` 导出的 Compose 控制器和业
 
 - **`ui/src/ohosMain/kotlin/io/legado/app/napi/LegadoNativeExports.kt`**
   - 用 `@CName("legado_xxx")` 注解导出 C ABI 函数
-  - 当前导出 6 个函数: chineseT2S / chineseS2T / md5Encode / formatPercentUs / isProvidersRegistered / registerOhosProviders
+  - 提供工具、书架、章节、书源导入和平台回调等接口，字符串释放约定见第 5 节。
 
 ### 3.2 napi 桥接层 (ohosApp/entry/src/main/cpp)
 
-- **`legado_napi.cpp`** - napi module 实现, 通过 dlsym 加载 .so 符号并包装为 ArkTS 方法
+- **`legado_napi.cpp`** - NAPI 模块入口，注册同步和异步方法。
+- **`legado_async.h`** - Promise 接口，使用生成的 C 头直接调用 `legado_execute_async` 和 `legado_free_string`。
 - **`CMakeLists.txt`** - 链接 `libace_napi.z.so` + `liblegado_shared.so` 编译为 `liblegado_napi.so`
 - **`types/liblegado_napi/Index.d.ts`** - ArkTS 侧 TypeScript 类型声明
 
@@ -72,9 +75,9 @@ ArkTS 通过 NAPI 获取 `liblegado_shared.so` 导出的 Compose 控制器和业
   LegadoApp
 - **`entryability/EntryAbility.ets`** - UIAbility 入口, onCreate 中调用 `registerOhosProviders()`
 
-### 3.4 ohosMain 配置 provider stub
+### 3.4 ohosMain 配置服务
 
-- **`core/src/ohosMain/.../config/OhosPreferenceProvider.kt`** - 文件持久化的 PreferenceProvider stub
+- **`core/src/ohosMain/.../config/OhosPreferenceProvider.kt`** - 基于沙箱 JSON 文件的 PreferenceProvider
 - **`core/src/nativeMain/.../config/NativeAppConfigAccessor.native.kt`** - AppConfigAccessor 实现 (iOS/鸿蒙共用, 委托 PreferenceProvider, 由 OhosProviderRegistry 注册)
 - **`ui/src/ohosMain/.../config/OhosProviderRegistry.kt`** - 集中注册入口 `registerOhosProviders()`
 
@@ -187,19 +190,83 @@ string), **不会**变成 `want.uri`。所以 route 值必须是**裸路由名**
 
 - **ArkTS → C**: napi_get_value_string_utf8 拷贝到 napi 层 buf, 由 napi 层管理生命周期
 - **C → Kotlin**: Kotlin 端用 `input.toKString()` 拷贝为 Kotlin String (C 指针仍由 napi 层管理)
-- **Kotlin → C**: Kotlin 端用 `result.cstr.getPointer(nativeHeap)` 在 Kotlin/Native 堆上分配, 直到 module 卸载
-- **C → ArkTS**: napi_create_string_utf8 会拷贝走, Kotlin 端指针理论上可立即释放 (但当前简化为不释放, 避免悬挂指针)
+- **Kotlin → C**：返回的字符串由 Kotlin 在 `nativeHeap` 上分配。调用方取得所有权，复制完成后调用一次 `legado_free_string`。函数返回后 C++ 才开始复制，因此返回值不能使用函数内的 `memScoped`。
+- **同步 C → ArkTS**：`CopyKotlinString` 统一创建 ArkTS 字符串，成功和失败路径均释放 Kotlin 返回的指针。没有解析到释放函数时跳过分配并使用静态兜底值。
 
-### 5.3 长期改进建议
+### 5.3 字符串接口维护
 
-- **方案 A (推荐)**: Kotlin 端用 `memScope { ... }` 限定字符串生命周期到 napi 调用结束, 配合 napi_create_string_utf8 拷贝, 实现 zero-leak
-- **方案 B**: 引入 `kotlinx.cinterop.CValuesRef` + `napi_create_external_string` 显式管理外部内存
+新增同步字符串接口时，Kotlin 端使用 `allocateCString`，C++ 端使用 `CopyKotlinString`。静态兜底值只传入第三个参数。仅在同步回调期间借用的字符串仍可使用 `memScoped`。
 
-### 5.4 异常处理
+### 5.4 异步调用与错误回传
 
-- Kotlin 端抛出异常会跨 C ABI 边界丢失 (Kotlin/Native 默认 abort 进程)
-- 当前 napi 层用 try-catch 包装关键调用, 异常时返回 mock 字符串
-- 长期建议: 用 `kotlin.native.concurrent.freeze()` + `WorkerBoundReference` 隔离, 配合 napi 的异常通道回传错误信息
+ArkTS 页面优先使用下表中的 Promise 方法。原同步接口保持原有返回类型和失败兜底，数据库同步调用仅供 Worker 使用。
+
+| 接口 | 成功结果 |
+| --- | --- |
+| `bookshelfListAsync()` | 书架 JSON 数组字符串 |
+| `searchBookAsync(query)` | 书架内搜索结果 JSON 数组字符串 |
+| `chapterListAsync(bookUrl)` | 目录 JSON 数组字符串 |
+| `loadChapterAsync(bookUrl, chapterIndex)` | 本地正文，书籍、章节或缓存未命中返回空字符串 |
+| `importBookSourceAsync(json)` | 有效条目数。空数组或全部条目缺少名称或地址时返回 0 |
+| `buildMarkdownViewerHtmlAsync()` | 可直接传给 Web 组件的 HTML |
+
+`Queue` 在 ArkTS 调用线程校验、复制参数。每个请求独立持有输入、结果和 Promise。
+`Execute` 在 NAPI 工作线程调用 Kotlin，无需访问 ArkTS 对象。Kotlin 通过 `size` 返回 UTF-8 字节数或导入数量，负值表示返回的是错误码。
+`Complete` 回到调用线程完成 Promise，释放工作项和 Kotlin 返回的内存。
+每个 NAPI 环境的六个接口共用 FIFO 队列，初始上限为 2 个已提交的工作项和 8 个等待项。满载时在复制输入前拒绝新请求，返回 `E_BUSY`。如用户仍需要结果，可在先前请求完成后重试。该限制不覆盖同步接口、其他 TSFN 通道或其他环境。
+
+取消时将接口返回的原始 Promise 传给 `legado.cancelAsync(task)`。必须继续处理该 Promise 的拒绝。由 then 或 async 包装生成的新 Promise 不能代替原对象。
+
+- 返回 true 表示接受取消，原 Promise 以 `E_CANCELLED` 拒绝。等待项立即移出。已提交项目先尝试 `napi_cancel_async_work`，运行中的只读操作取消对应 Kotlin Job，等到 Complete 才释放工作项、Job 和执行名额。已结束但尚未交付的只读结果可丢弃。
+- 返回 false 表示未接受本次取消，可能已结束、已取消、对象不属于本环境，或书源导入已经起跑。写库开始后保留实际执行结果。
+- Markdown 页面销毁会取消当前请求。重开页面不复用已取消的任务。对同一页面的重复加载仍复用请求，旧回调不得覆盖新页面缓存。
+- `legado_execute_async` 新增第五个参数 handle。只读任务使用 `legado_async_job_create/cancel/release` 管理 StableRef，导入传空指针。重新生成 C 头，配套发布 Kotlin、C++ 和 ArkTS。
+
+捕获 Promise 拒绝时读取 `(e as LegadoBridgeError).code`。Kotlin 只传稳定错误码，避免在 ArkTS 日志暴露书源、查询词或正文。
+
+| 错误码 | 含义 |
+| --- | --- |
+| `E_ARGUMENT` | 参数数量、类型或范围错误。字符串入参不允许 NUL，章节索引为 0 到 2147483647 的整数 |
+| `E_SOURCE_JSON` | 书源数据不能解码为书源数组 |
+| `E_MARKDOWN` | 模板或内联资源读取失败，可再次打开重试 |
+| `E_KOTLIN` | 其他 Kotlin 执行异常，包括数据库访问失败 |
+| `E_BUSY` | 异步队列已满，请求未提交 |
+| `E_CANCELLED` | 工作项或 Kotlin 协程被取消 |
+| `E_ASYNC` / `E_RESULT` | 异步调度或结果转换失败 |
+| `E_METHOD` | C++ 与 Kotlin 的方法名不匹配 |
+
+在 macOS 执行 `stageOhosNativeLibraries` 生成头文件后，从仓库根目录运行 `node ohosApp/tests/async-bridge.cjs`。
+该测试用 Node-API 运行实际 C++ 异步桥，模拟 Kotlin 导出，检查并发、参数校验、错误码和返回值释放。真机仍需验证实际数据库、资源读取和 Web 组件生命周期。
+
+### 5.5 文件与前台 WebView
+
+- 文件桥请求仍带 requestId 和 gen。导入用 `copyDocumentTo { uri, destDir, destPath }`，相册用 `saveImageToAlbum { extension, srcPath, size }`，size 为字节数。移除旧的 pickDocumentContent 消息和相册 Base64 数据字段，Kotlin 与 ArkTS 需配套发布。
+- 复制类调用在工作线程等待真实回执。正常回执前由 ArkTS 关闭文件，Kotlin 最终清除相册源缓存。通道断开时，导入目标交给 ArkTS 在复制结束后清理。
+- 前台 WebView 的页面完成、历史变化和标题事件回传 instanceId、可用的 url 和 canGoBack。同步查询只读快照，脚本和 Cookie 按 requestId 挂起等待，释放只结算对应实例。详见[第四轮验收](OPTIMIZATION.md#第四轮实现与验收)。
+
+### 5.6 系统崩溃现场归档
+
+`reportHostException(kind, detail): boolean` 通过生成的 C 头调用 `legado_report_host_exception`。仅当 Kotlin 写入成功且读回的文本与原文一致时返回 1，NAPI 转为 true。参数缺失、NUL 截断风险、写入或校验失败均不得确认归档。
+
+[系统崩溃桥](entry/src/main/ets/bridge/SystemCrashBridge.ets) 仅在明确收到 true 后清理完整读取且文件标识、大小和时间未变化的系统日志。异常、短读、编码损失或超限时保留原件。详见[第五轮验收](OPTIMIZATION.md#第五轮实现与验收)。
+
+### 5.7 TSFN 与偏好
+
+[线程安全函数队列](entry/src/main/cpp/legado_tsfn.h) 按通道和注册代次隔离。Window、FilePicker、Permission、Pdf 各允许 32 个正 ID 请求等待 JS 回调，开始回调即释放名额。该上限不含 ArkTS 已启动的异步操作，也不限制字节数。窗口普通指令用 0，保持顺序且不占业务名额。亮度用内部标记 -1，只覆盖连续排队的亮度，不跨其他指令合并。
+
+单次投递失败用原正 ID 回传 `ok=false`、`code`、`error`、`requestGen`。队满为 `E_BUSY`，代次失效为 `E_CHANNEL_CLOSED`，参数转换或投递失败为 `E_DISPATCH`，同步回调抛错为 `E_CALLBACK`。ArkTS 异步结果仍由各处理器回送。通道重绑沿用 ID 0 通知。文件清理失败保留补发登记。
+
+`setPreferencesForeground(active: boolean): boolean` 对接 `legado_preferences_foreground`。前台仅合并 [OhosPreferenceProvider](../core/src/ohosMain/kotlin/io/legado/app/help/config/OhosPreferenceProvider.kt) 列出的八个滑动设置。首次修改安排 200 ms 后写最新快照，每次修改立即更新内存并通知。普通键、删除、后台写入以及退后台、窗口或 Ability 销毁时同步保存待写快照。返回 false 表示仍有未保存内容或提供方不可用，失败后可重试。强杀可能丢失尚未写入的滑动值。
+
+### 5.8 列表与启动诊断
+
+同步与异步目录共用三列查询，按 index 升序直接编码 index、title、url，保留 0 和空字符串。书架和搜索仍用 Book 序列化器。三者编码时逐行检查取消，仍返回完整数组。原生输出直接分配 UTF-8 长度加 1 的缓冲并写尾零，异步返回长度不含尾零，调用方仍用 legado_free_string 释放。
+
+调试包的 PERF 记录固定列表类别、行数、查询与编码微秒数及结果字符长度，不记录查询词、标题、网址和正文。STARTUP 记录 Provider 注册各阶段及累计耗时。复测方法及本地数据见[第七轮验收](OPTIMIZATION.md#第七轮验收)。
+
+### 5.9 图片性能诊断
+
+鸿蒙 `ImageBitmapLoader` 在已启用调试日志时记录图片阶段。事件只包含用途标志、目标长边、原始字节数和微秒耗时。阶段值为 `bitmap_hit`、`bitmap_race_hit`、`bytes_failed`、`decoded` 或 `decode_failed`。日志默认不启用，已有日志队列满时仍丢弃诊断事件，不阻塞图片加载。
 
 ## 6. 备选方案对比
 
@@ -207,7 +274,7 @@ string), **不会**变成 `want.uri`。所以 route 值必须是**裸路由名**
 - ✓ KMP 共享 commonMain 代码直接复用
 - ✓ 不需要重写业务逻辑
 - ✗ napi 桥接层有 C++/C 双层模板代码
-- ✗ Kotlin/Native linuxArm64 ABI 与 OpenHarmony aarch64-linux-ohos 需验证
+- ✗ 构建依赖 CPF 版本与 AGP 兼容补丁
 
 ### 方案 B: KMP + ArkTS 重写 UI 层
 - ✓ 完全用 ArkTS 风格, 不依赖 Compose Multiplatform
@@ -219,7 +286,7 @@ string), **不会**变成 `want.uri`。所以 route 值必须是**裸路由名**
 - ✗ 性能差 (WebView 启动开销)
 - ✗ ArkTS 与 JS 互操作复杂度等同于 napi
 
-## 7. 当前 KP4 阶段已实现
+## 7. KP4 阶段记录
 
 - [x] ohosApp 工程基础结构 (AppScope / entry / build-profile / hvigorfile / oh-package)
 - [x] ArkTS UI 骨架 (EntryAbility / Index)
@@ -229,17 +296,21 @@ string), **不会**变成 `want.uri`。所以 route 值必须是**裸路由名**
 - [x] ohosMain config provider stub (AppConfigAccessor / PreferenceProvider / 集中注册)
 - [x] 本文档 (INTEROP.md)
 
-## 8. 后续 KP5/KP6 待办
+## 8. 鸿蒙端优化进度
 
-- [ ] 验证 Kotlin/Native linuxArm64 产物在鸿蒙 aarch64-linux-ohos 上运行 (符号兼容性)
-- [ ] 引入真实 BookshelfViewModel 通过 napi 暴露 (含 List<Book> 序列化)
-- [x] 接入 Room KMP BundledSQLiteDriver 在鸿蒙端做真实数据库读写 (KP6 已落地, 详见第 10 节)
-- [ ] 接入 Ktor CIO 在鸿蒙端做真实 HTTP (BookSource 加载)
-- [ ] 用 @ohos.data.preferences 替换 OhosPreferenceProvider stub (原生体验)
-- [ ] 用 @ohos.file.fs 替换 AppFilesDir stub (真实沙箱路径)
-- [ ] 用 @ohos.multimedia.image 替换 BookImageStorage stub (真实封面加载)
-- [ ] 完善 napi 内存生命周期 (方案 A: memScope)
-- [ ] 实现异步 napi (用 napi_create_async_work 包装 suspend KMP 函数)
+以下按当前实现整理。第 7、10 节保留早期阶段记录，历史验证结果见 [README](README.md)。
+
+- [x] 使用 CPF `ohosArm64` 目标，已有真机启动记录。
+- [x] 共享 Compose UI 直接使用 KMP 业务层。NAPI 书架查询走 DAO，无需额外传递 ViewModel。
+- [x] Room 已接入。单章缓存按书籍 URL 和章节索引查询，书源导入一次批量写入。
+- [x] `registerNativeHttpProvider` 注册网络实现，`EntryAbility` 在初始化前注入沙箱文件和缓存路径。
+- [x] `registerNativeBookImageStorage` 和 `registerOhosBookImageLoader` 接入图片存储和封面加载。
+- [x] 保留 `legado_config.json`，串行写入，跳过已成功保存的重复值，支持空值删除。迁移到系统 Preferences 仍是可选方案。
+- [x] 统一释放 9 个字符串接口返回的原生内存，Markdown 模板读取失败后允许重试。
+- [ ] 真机回归长目录单章读取、批量导入、重启后偏好恢复及反复打开 Markdown 页的内存变化。
+- [x] 书架、搜索、目录、单章和导入提供异步接口，Markdown 查看器已切换到异步加载。
+- [x] 以上六个异步接口通过 Promise 拒绝回传错误，与正常空结果分开处理。
+- [x] 异步接口限制执行和排队数量，按原 Promise 取消。系统日志在归档确认后清理。
 
 ## 9. 参考链接
 

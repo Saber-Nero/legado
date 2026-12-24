@@ -473,7 +473,7 @@ private fun probeSvgSize(bytes: ByteArray): ImageSize? {
  *    插件源分流 → 解密 → 校验 → 落盘），与章节图片批量下载同一条编排
  *
  * 解码走 [decodeBytesSampled] (I2 图片加载深度优化): 按 [SAMPLE_MAX_DIM] 长边上限解码前采样
- * (jvm ImageIO setSourceSubsampling / android inSampleSize / iOS Skia 后缩放 / ohos 全尺寸),
+ * (jvm ImageIO setSourceSubsampling / android inSampleSize / iOS Skia 后缩放 / ohos ImageKit 目标尺寸或 CPF 后缩放),
  * 采样失败依次回落 [decodeSvgFallback] (SVG 矢量按目标长边渲染, 对齐原版
  * `decodeBitmap ?: SvgUtils.createBitmap`) 与 compose resources `decodeToImageBitmap`
  * 全尺寸解码 (格式兜底如桌面 WEBP)。尺寸探测 [probeImageSize] 支持 SVG 头 (width/height/viewBox),

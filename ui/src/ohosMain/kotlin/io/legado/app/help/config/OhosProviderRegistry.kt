@@ -1,6 +1,8 @@
 package io.legado.app.help.config
 
 import io.legado.app.api.controller.registerNativeBookControllerProviders
+import io.legado.app.constant.DebugTrace
+import io.legado.app.utils.systemNanoTime
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.registerNativeAndroidId
 import io.legado.app.data.OhosDatabaseDriver
@@ -21,6 +23,7 @@ import io.legado.app.help.regex.registerNativeRegexErrorHandler
 import io.legado.app.help.file.registerNativeFileDownloader
 import io.legado.app.help.image.NativeBitmapProvider
 import io.legado.app.help.image.OhosImageOps
+import io.legado.app.help.image.OhosImageMemory
 import io.legado.app.help.image.registerOhosBookImageLoader
 import io.legado.app.help.http.registerDefaultOhosCookieStoreProvider
 import io.legado.app.help.http.registerOhosNativeChallengeSolver
@@ -141,6 +144,16 @@ private var providersRegistered = false
 fun registerOhosProviders() {
     if (providersRegistered) return
     providersRegistered = true
+    val started = DebugTrace.start()
+    var previous = started
+    fun checkpoint(stage: String) {
+        if (started == 0L) return
+        val now = systemNanoTime()
+        DebugTrace.event("STARTUP") {
+            "providers stage=$stage us=${(now - previous) / 1000} totalUs=${(now - started) / 1000}"
+        }
+        previous = now
+    }
 
     // 0. 主线程 id 捕获 (任何 JS eval / webView 调用之前, EntryAbility.onCreate 在主线程执行本函数)
     registerOhosMainThread()
@@ -173,10 +186,12 @@ fun registerOhosProviders() {
     registerComposeStringProviders()
     // 规则订阅每日自动更新的导入实现 (复用 :ui 的导入链, 见 RuleSubAutoUpdateHook)
     registerUiRuleSubAutoUpdateHook()
+    checkpoint("base")
 
     // 1.06 Preference provider (须在 AppLog 宿主之前: 宿主的 recordLog 门直读 PreferenceProviders,
     // 晚注册则这中间的 AppLog.put 全按 recordLog=false 走, 不落盘)
     registerOhosPreferenceProvider()
+    checkpoint("preferences")
 
     // 1.1 AppLog 宿主 (崩溃日志落盘到 {filesDir}/logs, 供 CrashLogProvider 收集;
     // 须在 AppFilesDirs 之后 (日志目录从 filesDir 派生)、任何 AppLog.put 之前)
@@ -217,17 +232,20 @@ fun registerOhosProviders() {
     // 2.4.5 直链上传配置 provider (Store 落 {filesDir}/directLinkUploadRule.json + Defaults 读默认数据,
     // 须在 AppFilesDirs + DefaultDataResourceProvider 之后; 供备份/恢复与直链上传配置用)
     registerNativeDirectLinkUploadProviders()
+    checkpoint("config")
 
     // 2.5 HTTP provider (napi 桥接 @ohos.net.http, 注册到 OkHttpClientProviders + OkHttpProxyClientProviders)
     // 必须在数据库/书籍缓存之前: BookImageStorage/FileDownloader 取 OkHttpClient,
     // AnalyzeUrlCore 取 OkHttpProxyClient; 未注册时这些调用抛 IllegalStateException
     // (与 iOS 端位置对齐: 文件目录 → 配置 → HTTP provider → 数据库)
     registerNativeHttpProvider()
+    checkpoint("http")
 
     // 3. 数据库 provider (AppDatabase + AppDb, 依赖 AppFilesDirs)
     // 与 desktop Main.kt 中 `AppDatabaseProviders.register + AppDbProviders.register` 两步对齐
     // registerNativeAppDb 一次性注册 NativeAppDatabaseProvider + NativeAppDbAccessor (两端共用, 替代原 ohosMain 专属实现)
     registerNativeAppDb(OhosDatabaseDriver())
+    checkpoint("database")
 
     // 4. 书籍缓存 provider (BookStorage + BookHelp, 依赖 AppFilesDirs)
     // 与 desktop Main.kt 中 `BookStorageProviders.register + BookHelpProviders.register` 顺序对齐
@@ -257,10 +275,12 @@ fun registerOhosProviders() {
 
     // 5.7 压缩包 provider (zip/cbz, NativeZipCodec + RemoteZipCore; rar/7z 明确抛异常)
     registerNativeArchiveProvider()
+    checkpoint("storage")
 
     // 6. JS 引擎 provider (OhosJsEngine + OhosImageOps + SharedJsScope + JsCryptoProviders), 必须在任何 JS eval 之前
     // (解除 KP4 P0 阻塞: 鸿蒙端 JS 引擎缺失导致书源规则解析全失效)
     registerNativeJsEngines(OhosImageOps)
+    checkpoint("js")
 
     // 6.2 webBook 编排 provider (BookInfoRefresher/IntentData/RegexReplacer), 须在 JsEngines 之后
     // (NativeRegexReplacer 的 @js: 分支依赖已注册的 JsEngines)
@@ -281,6 +301,7 @@ fun registerOhosProviders() {
     // 6.5b 封面图片加载器 (OhosBookImageLoader: 复用 ImageBitmapLoader 图像管线;
     // 须在 AppDbProviders/OkHttpClientProviders 注册之后, 任何封面加载之前;
     // 音频页封面/模糊背景/书架封面此前因未注册恒占位)
+    OhosImageMemory.configure()
     registerOhosBookImageLoader()
 
     // 6.55 PDF 渲染后端 (官方 PDFKit 经 PdfBridgeHandler 桥接, shared PdfFileShared 编排骨架调用)
@@ -294,6 +315,7 @@ fun registerOhosProviders() {
     // 须在 BookStorage/LocalBookLocator/BitmapProviders 之后, 任何 FileBook 调用之前;
     // 鸿蒙注册目录授权装饰器 (外部授权目录的读取/属性/删原文件先激活再委托 native 实现)
     registerOhosFileBookAccessor()
+    checkpoint("content")
 
     // 7. TTS 引擎 provider (OhosSystemTtsEngine, napi 桥接 @ohos.textToSpeech), 在 JsEngines 之后
     // (与 desktop Main.kt 中 `TtsEngineProvider.register(DesktopSystemTtsEngine())` 位置一致)
@@ -324,6 +346,7 @@ fun registerOhosProviders() {
     // 注册 CookieJarBridge (commonMain SharedCookieJarBridge, 1:1 复刻 app CookieManager)
     // 须在 CookieStoreProvider 之后 (bridge 通过 CookieStoreProviders.get() 间接访问存储)
     registerSharedCookieJarBridge()
+    checkpoint("services")
 
     // 8.7 UI provider (Toast / OpenUrl / UserAgent, JsExtensionsCommon 在 JS eval 时回调)
     // 必须在任何 JS 执行之前 (JS eval 在本函数返回后由业务代码触发)。
@@ -376,6 +399,7 @@ fun registerOhosProviders() {
     // 对照 Android MainActivity / desktop Main.kt; 未注册时 ImageResolverProviders.createOrNull
     // 返回 null, 排版静默跳过图片 —— 此前两端漏注册, 图片全部不显示)
     registerReaderImageResolver()
+    checkpoint("ui")
 
     // 9. Web 服务 provider (WebAssetSource + WebStrings + WebServerPlatform, iOS/鸿蒙共用 Ktor server 壳)
     // 仅注册平台实现, 不启动服务 (WebServerManager.start 由用户操作触发)
@@ -385,4 +409,5 @@ fun registerOhosProviders() {
     // 经 NativeReadBookStateProvider 桥接阅读页挂接的 ReadBookShared)
     registerNativeBookControllerProviders()
     registerNativeWebServerPlatform()
+    checkpoint("web")
 }

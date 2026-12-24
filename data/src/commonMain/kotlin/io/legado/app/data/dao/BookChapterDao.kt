@@ -8,6 +8,10 @@ import androidx.room3.Update
 import io.legado.app.data.entities.BookChapter
 import kotlinx.coroutines.flow.Flow
 
+/** 目录传输只需这三列。无默认值，序号 0 和空字符串也必须输出。 */
+@kotlinx.serialization.Serializable
+data class ChapterListEntry(val index: Int, val title: String, val url: String)
+
 @Dao
 interface BookChapterDao {
 
@@ -16,6 +20,9 @@ interface BookChapterDao {
 
     @Query("select * from chapters where bookUrl = :bookUrl order by `index`")
     suspend fun getChapterList(bookUrl: String): List<BookChapter>
+
+    @Query("select `index`, title, url from chapters where bookUrl = :bookUrl order by `index`")
+    suspend fun getChapterEntries(bookUrl: String): List<ChapterListEntry>
 
     @Query("select * from chapters where bookUrl = :bookUrl and `index` >= :start and `index` <= :end order by `index`")
     suspend fun getChapterList(bookUrl: String, start: Int, end: Int): List<BookChapter>

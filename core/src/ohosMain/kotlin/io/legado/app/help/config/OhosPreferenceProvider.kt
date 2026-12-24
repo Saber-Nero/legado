@@ -1,39 +1,26 @@
 package io.legado.app.help.config
 
-import kotlin.concurrent.Volatile
-
 import io.legado.app.constant.AppLog
+import io.legado.app.constant.PreferKey
+import io.legado.app.help.coroutine.IoDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import io.legado.app.help.file.AppFilesDirs
 import io.legado.app.help.writeTextAtomically
+import io.legado.app.utils.File
+import kotlin.concurrent.Volatile
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import io.legado.app.utils.File
 
 /**
- * [PreferenceProvider] 的鸿蒙 (OHOS) 文件持久化 stub 实现。
- *
- * 鸿蒙平台没有 SharedPreferences, 当前用 kotlin.io.File + kotlinx-serialization.json
- * 在 [AppFilesDirs.filesDir] 下持久化为 `legado_config.json`:
- * - 读: 文件存在则解析为 JsonObject, 否则空 Map
- * - 写: 全量序列化为 JSON 文本整份原子落盘 ([writeTextAtomically]: 同目录临时件 + 改名就位;
- *   配置项数量少, 全量写可接受)
- *
- * 写入必须是整份的: 直接覆盖写会在写完之前把文件截断, 而本类启动时按同一路径整读该文件,
- * 半截 JSON 解析失败会让 [cache] 退回空表 —— 用户看到的是全部配置被重置。
- *
- * 模式参考桌面端 `DesktopPreferenceProvider` (java.util.prefs 持久化):
- * 鸿蒙端额外做文件持久化, 适合最小可运行骨架; 后续接入鸿蒙原生
- * `@ohos.data.preferences` 时, 通过 napi 桥接替换本 stub。
- *
- * 注: [AppFilesDirs] 在鸿蒙端默认注册为空串 ([OhosAppFilesDir]),
- * 此处对空串 filesDir 退化为内存 Map (不持久化, 进程退出即丢失),
- * 让单元测试与早期骨架可运行; 真实接入时 [registerOhosAppFilesDir] 应先注入有效路径。
- *
- * 注: kotlin.io.File 在 Kotlin/Native linuxArm64 上由标准库支持 (基于 POSIX fs),
- * 行为与 JVM java.io.File 等价, 可直接使用。
+ * 鸿蒙偏好保存在沙箱 legado_config.json，沿用现有格式。
+ * 读者使用不可变快照，写者串行更新快照并原子替换文件，避免并发写丢失其他键。
+ * 未注入 filesDir 时仅保存在内存中。
  */
 class OhosPreferenceProvider(
     private val fileName: String = "legado_config.json",
@@ -46,7 +33,38 @@ class OhosPreferenceProvider(
         prettyPrint = false
     }
 
-    // 内存缓存: lazy 加载, 写入时同步回写
+    private val writeLock = SynchronizedObject()
+    private val writer = CoroutineScope(SupervisorJob() + IoDispatcher)
+    private var dirty = false
+    private var foreground = false
+    private var scheduled = false
+
+    // 仅合并可重复覆盖的滑动设置。账号、权限、删除等仍立即写盘。
+    private val sliderKeys = setOf(
+        PreferKey.autoReadSpeed, PreferKey.mangaAutoPageSpeed, PreferKey.ttsSpeechRate,
+        PreferKey.audioLyricOverlayFontSize, PreferKey.audioLyricOverlayBackgroundAlpha,
+        PreferKey.bottomBarIconSize, PreferKey.bottomBarHeight, PreferKey.batchChangeSourceDelay,
+    )
+
+    fun setForeground(active: Boolean): Boolean = synchronized(writeLock) {
+        foreground = active
+        if (!active && dirty) persist()
+        !dirty
+    }
+
+    // 固定窗口从首次更新开始，持续拖动也会定期落盘。任务只读取最新快照。
+    private fun scheduleWrite() {
+        if (scheduled) return
+        scheduled = true
+        writer.launch {
+            delay(200)
+            synchronized(writeLock) {
+                scheduled = false
+                if (dirty) persist()
+            }
+        }
+    }
+
     @Volatile
     private var cache: JsonObject = loadFromFile()
 
@@ -68,7 +86,7 @@ class OhosPreferenceProvider(
     private fun persist() {
         val file = resolveFile() ?: return  // 内存模式, 不持久化
         runCatching {
-            writeTextAtomically(
+            dirty = !writeTextAtomically(
                 file.path,
                 json.encodeToString(JsonObject.serializer(), cache),
             )
@@ -96,61 +114,30 @@ class OhosPreferenceProvider(
     override fun getFloat(key: String, default: Float): Float =
         getPrim(key)?.content?.toFloatOrNull() ?: default
 
-    override fun putString(key: String, value: String?) {
-        cache = buildJsonObject {
-            cache.forEach { (k, v) -> put(k, v) }
-            if (value != null) {
-                put(key, value)
+    private fun update(key: String, value: JsonPrimitive?) {
+        synchronized(writeLock) {
+            val previous = cache
+            if (previous[key] != value) {
+                val next = previous.toMutableMap()
+                if (value == null) next.remove(key) else next[key] = value
+                cache = JsonObject(next)
+                dirty = true
             }
-            // null 等价于移除 (与 SharedPreferences.Editor.remove 行为一致)
+            // 上一次落盘失败时，即使写入相同值也要重试。
+            if (dirty) {
+                if (foreground && value != null && key in sliderKeys) scheduleWrite() else persist()
+            }
         }
-        persist()
-        notifyChanged(key)
+        // 遵守 PreferenceProvider 的逐次通知约定，避免在写锁内运行监听器。
+        notifier.notifyChanged(key)
     }
 
-    override fun putInt(key: String, value: Int) {
-        cache = buildJsonObject {
-            cache.forEach { (k, v) -> put(k, v) }
-            put(key, value)
-        }
-        persist()
-        notifyChanged(key)
-    }
-
-    override fun putBoolean(key: String, value: Boolean) {
-        cache = buildJsonObject {
-            cache.forEach { (k, v) -> put(k, v) }
-            put(key, value)
-        }
-        persist()
-        notifyChanged(key)
-    }
-
-    override fun putLong(key: String, value: Long) {
-        cache = buildJsonObject {
-            cache.forEach { (k, v) -> put(k, v) }
-            put(key, value)
-        }
-        persist()
-        notifyChanged(key)
-    }
-
-    override fun putFloat(key: String, value: Float) {
-        cache = buildJsonObject {
-            cache.forEach { (k, v) -> put(k, v) }
-            put(key, value)
-        }
-        persist()
-        notifyChanged(key)
-    }
-
-    override fun remove(key: String) {
-        cache = buildJsonObject {
-            cache.forEach { (k, v) -> if (k != key) put(k, v) }
-        }
-        persist()
-        notifyChanged(key)
-    }
+    override fun putString(key: String, value: String?) = update(key, value?.let { JsonPrimitive(it) })
+    override fun putInt(key: String, value: Int) = update(key, JsonPrimitive(value))
+    override fun putBoolean(key: String, value: Boolean) = update(key, JsonPrimitive(value))
+    override fun putLong(key: String, value: Long) = update(key, JsonPrimitive(value))
+    override fun putFloat(key: String, value: Float) = update(key, JsonPrimitive(value))
+    override fun remove(key: String) = update(key, null)
 
     override fun contains(key: String): Boolean = cache.containsKey(key)
 
@@ -164,8 +151,6 @@ class OhosPreferenceProvider(
         notifier.add(listener)
         return { notifier.remove(listener) }
     }
-
-    private fun notifyChanged(key: String) = notifier.notifyChanged(key)
 }
 
 /**

@@ -179,11 +179,17 @@ export interface VideoPipSurfaceReadyEvent {
   surfaceId: string;       // XComponent 真实 surface id
 }
 
+/** 原样转发系统 MemoryLevel，旧版系统不会发出新增的后台等级。 */
+export interface MemoryLevelEvent {
+  type: string;
+  level: number;
+}
+
 /** 后加的平台事件载荷集合 (共用 [emitPlatformEvent])。 */
 export type ExtraPlatformEvent =
   AudioDeviceChangeEvent | AudioFocusChangeEvent | PhoneCallStateEvent | NetworkAvailableEvent |
   NotificationActionEvent | ContinuousTaskCancelEvent | VideoPipSurfaceReadyEvent |
-  VideoPipStateEvent;
+  VideoPipStateEvent | MemoryLevelEvent;
 
 /**
  * 推送一条后加类型的平台事件 (媒体设备变化/音频焦点/电话状态/网络可用/通知按钮点击/长时任务取消)。

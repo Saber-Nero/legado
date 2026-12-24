@@ -8,6 +8,10 @@ import io.legado.app.help.image.jvmBookImageLoader
 import io.legado.app.help.image.loadMangaPage
 import io.legado.app.help.image.peekMangaPage
 import io.legado.app.help.image.preloadMangaPage
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+
+internal actual val mangaDecodeDispatcher: CoroutineDispatcher get() = Dispatchers.Default
 
 internal actual fun peekMangaPage(
     url: String,

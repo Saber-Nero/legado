@@ -9,7 +9,6 @@ package io.legado.app.ui.browser
 
 import kotlin.concurrent.Volatile
 
-import io.legado.app.constant.AppLog
 import io.legado.app.napi.OhosNativeBridge
 import io.legado.app.utils.KS_JSON
 import io.legado.app.utils.ignoreError
@@ -23,7 +22,9 @@ import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.toKString
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -45,7 +46,7 @@ import kotlin.native.CName
  *    `WebControllerCallJs` → ArkTS `registerWebController` 注册的回调;
  * 3. ArkTS 完成操作后调 `legado.webControllerCallback(requestId, resultJson)` → C++ dlsym
  *    `legado_web_controller_callback` → 本文件 [onOhosWebControllerCallback] → 唤醒
- *    [OhosVisibleWebViewBridge.invokeSync] 中阻塞的 CompletableDeferred, 或投递页面事件;
+ *    [OhosVisibleWebViewBridge.awaitResponse] 中挂起等待的 CompletableDeferred, 或投递页面事件;
  * 4. tsfn 注入由 C++ `registerWebController` 经 @CName [registerOhosWebControllerFn] 完成。
  *
  * # 协议 (与 ArkTS 侧逐字段对齐, 详见 ArkTS handler 注释)
@@ -76,9 +77,7 @@ import kotlin.native.CName
  * (与既有桥 "未注册 tsfn 即降级" 一致), 不影响其他端。
  *
  * # 线程
- * 命令侧 `runBlocking + withTimeoutOrNull` 阻塞 JS 引擎线程等待 ArkTS 回调 (同 Image/Http/WebView
- * 桥, 二者为不同线程, 无死锁); 反向结果/事件经 @CName 在 ArkTS 主线程直推, 监听器回调即在该线程
- * 执行 (与 [io.legado.app.napi.OhosPlatformEventChannel] 同口径, Compose 状态更新即在此线程)。
+ * 命令挂起等待响应。页面事件先更新实例快照，再通知监听器，允许回调同步查询状态。
  */
 
 /** ArkTS `registerWebController` 发来的前台 Web 命令 (Kotlin → ArkTS, 与既有桥请求同形)。 */
@@ -168,21 +167,20 @@ object OhosVisibleWebViewBridge {
     @Volatile
     private var dispatch: ((String) -> Unit)? = null
 
-    /** 同步命令等待槽: requestId → 等待项 (含归属实例, 释放时按实例清)。 */
-    private class PendingSync(val deferred: CompletableDeferred<String>, val instanceId: String)
+    private class PendingRequest(val instanceId: String, val deferred: CompletableDeferred<String?>)
+    private val pending = mutableMapOf<Long, PendingRequest>()
+    private val callbackScope = MainScope()
 
-    private val pending = mutableMapOf<Long, PendingSync>()
-
-    /** 异步命令回调槽: requestId → 回调项 (evaluateJavascript 用, 不阻塞调用线程)。 */
-    private class PendingAsync(val instanceId: String, val onResult: (String?) -> Unit)
-
-    private val asyncCallbacks = mutableMapOf<Long, PendingAsync>()
+    private class Page(val listener: OhosWebViewPageListener) {
+        var url: String? = null
+        var canGoBack = false
+    }
 
     /** 请求自增 ID (原子性由 [lock] 保护)。 */
     private var requestCounter = 0L
 
     /** 页面事件监听器 (Compose slot 按实例注册; 事件 JSON 带 instanceId 路由)。 */
-    private val pageListeners = mutableMapOf<String, OhosWebViewPageListener>()
+    private val pages = mutableMapOf<String, Page>()
 
     /** ArkTS `registerWebController` 是否已完成 (tsfn 注入)。 */
     fun isReady(): Boolean = dispatch != null
@@ -196,7 +194,7 @@ object OhosVisibleWebViewBridge {
 
     /** 注册本实例页面事件监听器 (slot 组合时设置, 也是实例活跃登记)。 */
     fun setPageListener(instanceId: String, listener: OhosWebViewPageListener) {
-        synchronized(lock) { pageListeners[instanceId] = listener }
+        synchronized(lock) { pages[instanceId] = Page(listener) }
     }
 
     /** 取下一个请求 ID。 */
@@ -211,7 +209,7 @@ object OhosVisibleWebViewBridge {
         synchronized(lock) {
             // release 是释放协议自身的正常步骤 (撤销登记与排命令同锁排序), 绕活跃检查;
             // 其余命令只发给活跃实例 (检查后释放被同锁排序阻断, 不会先 release 后旧 show)
-            if (action != "release" && !pageListeners.containsKey(instanceId)) {
+            if (action != "release" && !pages.containsKey(instanceId)) {
                 return false
             }
             val tsfn = dispatch ?: return false
@@ -232,26 +230,17 @@ object OhosVisibleWebViewBridge {
         sendRequest(nextRequestId(), action, payloadJson, instanceId)
     }
 
-    /**
-     * 同步命令: 阻塞等待 ArkTS 返回原始结果 JSON。
-     *
-     * @param action 命令 action
-     * @param payloadJson payload JSON 字符串
-     * @param instanceId 实例身份 (归属记账; 实例释放时未决等待被释放)
-     * @param timeoutMs 超时毫秒 (前台操作含页面加载, 给 15s, 对齐 AppConst.timeLimit)
-     * @return ArkTS 返回的结果 JSON; tsfn 未注册/发送失败/超时返回 null
-     */
-    fun invokeSync(action: String, payloadJson: String, instanceId: String, timeoutMs: Long = 15000L): String? {
+    /** 发送失败、超时、实例释放均返回 null。调用协程取消时也摘除登记。 */
+    private suspend fun awaitResponse(action: String, payloadJson: String, instanceId: String): String? {
         val requestId = nextRequestId()
-        val deferred = CompletableDeferred<String>()
-        synchronized(lock) { pending[requestId] = PendingSync(deferred, instanceId) }
-        if (!sendRequest(requestId, action, payloadJson, instanceId)) {
+        val deferred = CompletableDeferred<String?>()
+        synchronized(lock) { pending[requestId] = PendingRequest(instanceId, deferred) }
+        try {
+            if (!sendRequest(requestId, action, payloadJson, instanceId)) return null
+            return withTimeoutOrNull(15_000L) { deferred.await() }
+        } finally {
             synchronized(lock) { pending.remove(requestId) }
-            return null
         }
-        val result = runBlocking { withTimeoutOrNull(timeoutMs) { deferred.await() } }
-        synchronized(lock) { pending.remove(requestId) }
-        return result
     }
 
     /** 解析结果 JSON (失败返回 null)。 */
@@ -287,39 +276,27 @@ object OhosVisibleWebViewBridge {
         fire("loadUrl", KS_JSON.encodeToString(OhosWebUrlPayload(url = url)), instanceId)
     }
 
-    /** 同步执行 JS 并取回结果 (接口保留; 前台 host 走异步 [evaluateJavascript] 避免阻塞回调线程)。 */
-    fun runJavaScript(script: String, instanceId: String): String? {
-        val json = invokeSync("runJavaScript", KS_JSON.encodeToString(OhosWebScriptPayload(script)), instanceId)
-        return parseResult(json)?.result
+    suspend fun runJavaScript(script: String, instanceId: String): String? {
+        val json = awaitResponse("runJavaScript", KS_JSON.encodeToString(OhosWebScriptPayload(script)), instanceId)
+        return parseResult(json)?.takeIf { it.ok }?.result
     }
 
-    /** 异步执行 JS, 结果经 [onResult] 回调 (在 ArkTS 主线程回推; 不阻塞调用线程)。 */
     fun evaluateJavascript(script: String, instanceId: String, onResult: (String?) -> Unit) {
-        val requestId = nextRequestId()
-        synchronized(lock) { asyncCallbacks[requestId] = PendingAsync(instanceId, onResult) }
-        if (!sendRequest(requestId, "runJavaScript", KS_JSON.encodeToString(OhosWebScriptPayload(script)), instanceId)) {
-            synchronized(lock) { asyncCallbacks.remove(requestId) }
-            onResult(null)
+        // 立即入队，保持与 loadUrl/release 的调用顺序。恢复后在主线程通知调用方。
+        callbackScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val result = runJavaScript(script, instanceId)
+            invokeListenerSafely { onResult(result) }
         }
     }
 
-    /** 取当前页面 cookie (同步; 失败返回 null)。 */
-    fun getCookies(url: String, instanceId: String): String? {
-        val json = invokeSync("getCookies", KS_JSON.encodeToString(OhosWebUrlPayload(url = url)), instanceId)
-        return parseResult(json)?.cookie
+    suspend fun getCookies(url: String, instanceId: String): String? {
+        val json = awaitResponse("getCookies", KS_JSON.encodeToString(OhosWebUrlPayload(url)), instanceId)
+        return parseResult(json)?.takeIf { it.ok }?.cookie
     }
 
-    /** 当前页 URL (同步; 失败返回 null, 调用方回退预取 URL)。 */
-    fun getUrl(instanceId: String): String? {
-        val json = invokeSync("getUrl", KS_JSON.encodeToString(OhosWebUrlPayload()), instanceId)
-        return parseResult(json)?.url
-    }
+    fun getUrl(instanceId: String): String? = synchronized(lock) { pages[instanceId]?.url }
 
-    /** 是否可后退 (同步; 失败返回 false)。 */
-    fun canGoBack(instanceId: String): Boolean {
-        val json = invokeSync("canGoBack", KS_JSON.encodeToString(OhosWebUrlPayload()), instanceId)
-        return parseResult(json)?.canGoBack ?: false
-    }
+    fun canGoBack(instanceId: String): Boolean = synchronized(lock) { pages[instanceId]?.canGoBack ?: false }
 
     /** 后退一步 (fire-and-forget)。 */
     fun goBack(instanceId: String) {
@@ -338,28 +315,19 @@ object OhosVisibleWebViewBridge {
 
     /**
      * 释放本实例 (ArkUIView2 onRelease / 组件离开组合时调用, 幂等): 同一临界区摘本
-     * instanceId 的 listener/pending/async 并经 tsfn 排 release 命令 (FIFO: 既有命令先处理);
+     * instanceId 的 listener/pending 并经 tsfn 排 release 命令 (FIFO: 既有命令先处理);
      * 结束等待/回调在锁外执行 (外部回调不持锁, 防重入影响其他实例)。重复调用无未决项时
      * 只重复排 release, ArkTS 侧记录不存在时为 no-op, 不会重复结束回调。
      */
     fun releaseInstance(instanceId: String) {
-        val (settledPending, settledAsync) = synchronized(lock) {
-            val settledPending = pending.entries
-                .filter { it.value.instanceId == instanceId }
-                .onEach { pending.remove(it.key) }
-                .map { it.value }
-            val settledAsync = asyncCallbacks.entries
-                .filter { it.value.instanceId == instanceId }
-                .onEach { asyncCallbacks.remove(it.key) }
-                .map { it.value }
-            pageListeners.remove(instanceId)
-            // release 命令与撤销登记同锁排序: 排队队列里旧命令只能排在它之前
+        val settled = synchronized(lock) {
+            val requests = pending.filterValues { it.instanceId == instanceId }
+            requests.keys.forEach { pending.remove(it) }
+            pages.remove(instanceId)
             sendRequest(nextRequestId(), "release", "{}", instanceId)
-            settledPending to settledAsync
+            requests.values
         }
-        // 锁外结束等待/回调: 外部回调不持锁执行, 防重入影响其他实例
-        settledPending.forEach { it.deferred.complete("") }
-        settledAsync.forEach { it.onResult(null) }
+        settled.forEach { it.deferred.complete(null) }
     }
 
     /**
@@ -373,24 +341,18 @@ object OhosVisibleWebViewBridge {
             val event = parseResult(resultJson) ?: return
             // 按事件携带的实例身份路由 ( ArkTS 只推给存活实例; 无主事件静默丢弃)
             val listener = event.instanceId?.let { id ->
-                synchronized(lock) { pageListeners[id] }
+                synchronized(lock) {
+                    val page = pages[id] ?: return
+                    event.url?.takeIf { it.isNotBlank() }?.let { page.url = it }
+                    event.canGoBack?.let { page.canGoBack = it }
+                    page.listener
+                }
             } ?: return
             invokeListenerSafely { listener.onPageEvent(event) }
             return
         }
-        // 先查异步槽 (evaluateJavascript), 再查同步槽
-        val asyncCallback = synchronized(lock) { asyncCallbacks.remove(requestId) }
-        if (asyncCallback != null) {
-            val result = parseResult(resultJson)
-            invokeListenerSafely { asyncCallback.onResult(result?.result) }
-            return
-        }
         val deferred = synchronized(lock) { pending.remove(requestId)?.deferred }
-        if (deferred == null) {
-            AppLog.putDebug("未知 requestId 的前台 Web 回调: $requestId", tag = "ohos-webview")
-            return
-        }
-        deferred.complete(resultJson)
+        deferred?.complete(resultJson)
     }
 }
 
@@ -426,7 +388,7 @@ fun registerOhosWebControllerFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>)
  * 同 [registerOhosWebControllerFn]: 顶层函数保证 x0=requestId、x1=result 指针, 与 C++
  * `legado_int64_cstr_void_fn` 调用约定一致。
  *
- * @param requestId 与 [OhosVisibleWebViewBridge.invokeSync]/[OhosVisibleWebViewBridge.evaluateJavascript]
+ * @param requestId 与 [OhosVisibleWebViewBridge.awaitResponse]/[OhosVisibleWebViewBridge.evaluateJavascript]
  *   生成的 requestId 对应; 0 表示主动页面事件
  * @param result 结果/事件 JSON (UTF-8 C 字符串)
  */

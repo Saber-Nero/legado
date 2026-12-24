@@ -1,5 +1,7 @@
 # 鸿蒙开发与 Mac 环境迁移
 
+[鸿蒙端优化跟踪](OPTIMIZATION.md) · 各轮进度、图片缓存参数、真机验收和后续清单。
+
 本文记录 2026-12-14 在 Apple Silicon Mac 上的实际配置与验证结果，方便换电脑继续开发。
 使用 VS Code 编辑，使用 DevEco Studio 提供的 SDK 和 `devecocli` 构建、签名、部署。
 

@@ -7,12 +7,14 @@ import io.legado.app.constant.DebugTrace
 import io.legado.app.OhosDebugTrace
 import io.legado.app.OhosLaunchRequests
 import io.legado.app.data.AppDbProviders
+import io.legado.app.data.dao.ChapterListEntry
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookGroup
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.PreferenceProviders
+import io.legado.app.help.config.OhosPreferenceProvider
 import io.legado.app.help.config.registerOhosProviders
 import io.legado.app.help.crash.NativeCrashLogWriter
 import io.legado.app.ui.association.LegadoDeepLinkHandler
@@ -22,16 +24,26 @@ import io.legado.app.utils.ChineseUtils
 import io.legado.app.utils.KS_JSON
 import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.formatPercentUs as formatPercentUsValue
+import kotlinx.cinterop.StableRef
+import kotlinx.cinterop.asStableRef
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.value
 import kotlinx.cinterop.addressOf
-import kotlinx.cinterop.allocArrayOf
+import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.set
+import platform.posix.memcpy
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.nativeHeap
+import kotlinx.cinterop.pointed
 import kotlinx.cinterop.readBytes
 import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.toKString
@@ -39,10 +51,8 @@ import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.add
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import kotlinx.serialization.KSerializer
+import io.legado.app.utils.systemNanoTime
 import kotlin.native.CName
 
 /**
@@ -75,25 +85,44 @@ import kotlin.native.CName
  *
  * ## 内存模型
  * - 入参 `const char*` 由 napi 层从 ArkTS 字符串拷贝构造 (CString)
- * - 出参 `const char*` 由 Kotlin 端用 `nativeHeap` 分配 (napi_create_string_utf8 会拷贝走,
- *   理论上原指针可立即释放; 此处简化生命周期管理, 由 nativeHeap 管理直到 module 卸载)
+ * - 字符串出参由 nativeHeap 分配，调用方复制后必须调用 legado_free_string 一次。
  * - 详细内存约定见 ohosApp/INTEROP.md
  *
- * ## 同步语义
- * 业务函数 (bookshelf_list/search_book/load_chapter/import_booksource) 内部用 [runBlocking]
- * 把 suspend DAO 调用转同步 (Kotlin/Native runBlocking 在 napi 工作线程调用是安全的,
- * ArkTS 主线程不会调用这些函数, napi 层应在 worker 线程调用)。
+ * ## 线程约定
+ * Promise 接口统一由 NAPI 工作线程调用 legado_execute_async。
+ * 兼容同步接口使用 [runBlocking]，只应在 Worker 中调用。
  *
  * ## 编译要求
- * - Kotlin/Native linuxArm64 target 启用 (`-PenableOhosTarget=true`)
+ * - Kotlin/Native ohosArm64 target 启用 (`-PenableOhosTarget=true`)
  * - `binaries.sharedLib` 配置输出名为 `legado_shared` 的 .so
  *   (见 ui/build.gradle.kts sharedLib 段落注释)
  * - DevEco Studio 编译 entry 模块时把 .so 一起打包到 HAP
  */
 // @CName 必须用于顶层函数。对象成员会在 C ABI 中增加 C++ 调用方未传入的 thiz 参数。
-private fun allocateCString(value: String): CPointer<ByteVar> {
-    val bytes = value.encodeToByteArray()
-    return nativeHeap.allocArrayOf(bytes + byteArrayOf(0))
+private fun allocateCString(value: String): CPointer<ByteVar> =
+    allocateCString(value.encodeToByteArray())
+
+// 直接写入最终 C 缓冲，避免为结尾的 NUL 再复制一份完整 ByteArray。
+private fun allocateCString(bytes: ByteArray): CPointer<ByteVar> {
+    val output = nativeHeap.allocArray<ByteVar>(bytes.size.toLong() + 1)
+    if (bytes.isNotEmpty()) {
+        bytes.usePinned { memcpy(output, it.addressOf(0), bytes.size.toULong()) }
+    }
+    output[bytes.size] = 0
+    return output
+}
+
+@CName("legado_preferences_foreground")
+fun preferencesForeground(active: Int): Int = try {
+    val prefs = PreferenceProviders.get() as? OhosPreferenceProvider
+    if (prefs?.setForeground(active != 0) == true) 1 else 0
+} catch (_: Throwable) {
+    0
+}
+
+@CName("legado_free_string")
+fun freeLegadoString(value: CPointer<ByteVar>) {
+    nativeHeap.free(value.rawValue)
 }
 
 /**
@@ -202,164 +231,156 @@ fun registerProviders() {
     registerOhosProviders()
 }
 
-// ===== 业务类函数 (KP5 新增, 接入真实 KMP 数据) =====
+// 同步兼容接口和异步任务共用查询。仅同步接口将异常折叠为空结果。
+private suspend fun shelfJson(query: String? = null): String {
+    val started = DebugTrace.start()
+    val dao = AppDbProviders.get().bookDao
+    // flowByGroup 对特殊分组 IdAll 正确包含未分组书。
+    val books = if (query == null) {
+        dao.flowByGroup(BookGroup.IdAll).first()
+    } else {
+        dao.searchShelfBooks(query).first()
+    }
+    return encodeBridgeList(if (query == null) "shelf" else "search", started, books, Book.serializer())
+}
 
-/**
- * 获取书架书籍列表 (返回 JSON 数组字符串)。
- *
- * 调用链: `AppDbProviders.get().bookDao.flowByGroup(BookGroup.IdAll).first()` 取所有书架书籍,
- * 用 [KS_JSON] + [ListSerializer] 序列化为 JSON 数组字符串返回。
- *
- * 同步语义: 内部 [runBlocking] 把 suspend DAO 调用转同步, napi 层应在 worker 线程调用
- * (Kotlin/Native runBlocking 在主线程可能 deadlock, ArkTS 侧应通过 napi async work 调用)。
- *
- * 失败兜底: provider 未注册 / DAO 查询异常时返回 `"[]"` (空数组), 让 UI 显示空书架而非崩溃。
- *
- * @return UTF-8 C 字符串, JSON 数组格式 `[{"bookUrl":"...","name":"...","author":"...",...}, ...]`
- */
+private suspend fun cachedChapter(url: String, index: Int): String {
+    val db = AppDbProviders.get()
+    val book = db.bookDao.getBook(url) ?: return ""
+    val chapter = db.bookChapterDao.getChapter(url, index) ?: return ""
+    currentCoroutineContext().ensureActive()
+    return BookStorageProviders.get().getContent(book, chapter) ?: ""
+}
+
+private suspend fun chaptersJson(url: String): String {
+    val started = DebugTrace.start()
+    val chapters = AppDbProviders.get().bookChapterDao.getChapterEntries(url)
+    return encodeBridgeList("chapters", started, chapters, ChapterListEntry.serializer())
+}
+
+// 直接编码查询行，逐行检查取消，无需中间 JSON 树或第二份列表。
+private suspend fun <T> encodeBridgeList(
+    kind: String, started: Long, rows: List<T>, serializer: KSerializer<T>,
+): String {
+    val context = currentCoroutineContext()
+    context.ensureActive()
+    val encoding = DebugTrace.start()
+    val checked = object : AbstractList<T>() {
+        override val size get() = rows.size
+        override fun get(index: Int): T {
+            context.ensureActive()
+            return rows[index]
+        }
+    }
+    val result = KS_JSON.encodeToString(ListSerializer(serializer), checked)
+    if (started != 0L) DebugTrace.event("PERF") {
+        val queryUs = (encoding - started) / 1000
+        val encodeUs = (systemNanoTime() - encoding) / 1000
+        "bridge list=$kind rows=${rows.size} queryUs=$queryUs encodeUs=$encodeUs chars=${result.length}"
+    }
+    return result
+}
+
+private class InvalidSourceJson : Exception()
+
+private suspend fun importSources(json: String): Int {
+    val sources = try {
+        KS_JSON.decodeFromString(ListSerializer(BookSource.serializer()), json)
+    } catch (_: IllegalArgumentException) {
+        throw InvalidSourceJson()
+    }
+    val valid = sources.filter { it.bookSourceName.isNotBlank() && it.bookSourceUrl.isNotBlank() }
+    if (valid.isNotEmpty()) AppDbProviders.get().bookSourceDao.insert(*valid.toTypedArray())
+    return valid.size
+}
+
+private fun syncText(fallback: String, block: suspend () -> String): CPointer<ByteVar> =
+    allocateCString(runCatching { runBlocking { block() } }.getOrDefault(fallback))
+
 @CName("legado_bookshelf_list")
-fun bookshelfList(): CPointer<ByteVar> {
-    val json = runCatching {
-        runBlocking {
-            // 走 flowByGroup 正确分流 (getBooksByGroup 对负数特殊 id 位掩码会漏未分组书)
-            val books = AppDbProviders.get().bookDao.flowByGroup(BookGroup.IdAll).first()
-            KS_JSON.encodeToString(ListSerializer(Book.serializer()), books)
-        }
-    }.getOrNull() ?: "[]"
-    return allocateCString(json)
-}
+fun bookshelfList(): CPointer<ByteVar> = syncText("[]") { shelfJson() }
 
-/**
- * 在书架内搜索书籍 (返回 JSON 数组字符串)。
- *
- * 调用链: `AppDbProviders.get().bookDao.searchShelfBooks(query)` 取 Flow<List<Book>>,
- * 用 [first] 取首值, 序列化为 JSON 数组字符串返回。
- *
- * 注: 仅搜索书架内已有书籍 (按 name/author/originName/kind/intro 模糊匹配);
- * 不调网络搜索 (WebBook.searchBookAwait 编排复杂, 涉及多书源并发 + UI 进度回调,
- * 后续 KP6+ 在 ArkTS 侧直接调 KMP 业务类实现, 不通过 napi 同步桥接)。
- *
- * 同步语义: 同 [bookshelfList], 内部 [runBlocking] 转 suspend, napi 层应在 worker 线程调用。
- *
- * 失败兜底: 异常时返回 `"[]"` (空数组)。
- *
- * @param query 搜索关键词 (UTF-8 C 字符串)
- * @return UTF-8 C 字符串, JSON 数组格式 `[{"bookUrl":"...","name":"...",...}, ...]`
- */
 @CName("legado_search_book")
-fun searchBook(query: CPointer<ByteVar>): CPointer<ByteVar> {
-    val queryStr = query.toKString()
-    val json = runCatching {
-        runBlocking {
-            val books = AppDbProviders.get().bookDao.searchShelfBooks(queryStr).first()
-            KS_JSON.encodeToString(ListSerializer(Book.serializer()), books)
-        }
-    }.getOrNull() ?: "[]"
-    return allocateCString(json)
-}
+fun searchBook(query: CPointer<ByteVar>): CPointer<ByteVar> =
+    syncText("[]") { shelfJson(query.toKString()) }
 
-/**
- * 加载章节内容 (返回章节正文文本)。
- *
- * 调用链:
- * 1. `AppDbProviders.get().bookDao.getBook(bookUrl)` 取书籍
- * 2. `AppDbProviders.get().bookChapterDao.getChapterList(bookUrl)` 取章节列表
- * 3. 取 [chapterIndex] 对应章节
- * 4. `BookStorageProviders.get().getContent(book, chapter)` 读本地缓存正文
- *
- * 注: 仅读本地缓存, 不联网拉取 (WebBook.getContentAwait 编排复杂, 涉及书源规则解析,
- * 后续 KP6+ 在 ArkTS 侧直接调 KMP ReadBookViewModelShared.loadChapter 实现)。
- * 缓存未命中时返回空字符串, UI 显示"暂无章节内容"。
- *
- * 同步语义: 同 [bookshelfList], 内部 [runBlocking] 转 suspend, napi 层应在 worker 线程调用。
- *
- * 失败兜底: provider 未注册 / 书籍不存在 / 章节越界 / 读取异常时返回空字符串 `""`。
- *
- * @param bookUrl 书籍 URL (UTF-8 C 字符串, 与 Book.bookUrl 一致)
- * @param chapterIndex 章节索引 (0-based)
- * @return UTF-8 C 字符串, 章节正文文本 (缓存未命中时返回空字符串)
- */
 @CName("legado_load_chapter")
-fun loadChapter(bookUrl: CPointer<ByteVar>, chapterIndex: Int): CPointer<ByteVar> {
-    val bookUrlStr = bookUrl.toKString()
-    val content = runCatching {
-        runBlocking {
-            val book = AppDbProviders.get().bookDao.getBook(bookUrlStr) ?: return@runBlocking ""
-            val chapterList = AppDbProviders.get().bookChapterDao.getChapterList(bookUrlStr)
-            val chapter = chapterList.getOrNull(chapterIndex) ?: return@runBlocking ""
-            BookStorageProviders.get().getContent(book, chapter) ?: ""
-        }
-    }.getOrNull() ?: ""
-    return allocateCString(content)
-}
+fun loadChapter(bookUrl: CPointer<ByteVar>, chapterIndex: Int): CPointer<ByteVar> =
+    syncText("") { cachedChapter(bookUrl.toKString(), chapterIndex) }
 
-/**
- * 获取章节目录列表 (返回 JSON 数组字符串)。
- *
- * 调用链: `AppDbProviders.get().bookChapterDao.getChapterList(bookUrl)` 取章节列表,
- * 仅序列化 UI 所需字段 (index/title/url) 返回, 避免传输 BookChapter 全部字段。
- *
- * 同步语义: 同 [loadChapter], 内部 [runBlocking] 转 suspend, napi 层应在 worker 线程调用。
- *
- * 失败兜底: provider 未注册 / 章节列表为空 / 异常时返回 `"[]"` (空数组)。
- *
- * @param bookUrl 书籍 URL (UTF-8 C 字符串)
- * @return UTF-8 C 字符串, JSON 数组格式 `[{"index":0,"title":"...","url":"..."}, ...]`
- */
 @CName("legado_chapter_list")
-fun chapterList(bookUrl: CPointer<ByteVar>): CPointer<ByteVar> {
-    val bookUrlStr = bookUrl.toKString()
-    val json = runCatching {
-        runBlocking {
-            val list = AppDbProviders.get().bookChapterDao.getChapterList(bookUrlStr)
-            buildJsonArray {
-                list.forEach { ch ->
-                    add(buildJsonObject {
-                        put("index", ch.index)
-                        put("title", ch.title)
-                        put("url", ch.url)
-                    })
-                }
-            }.toString()
-        }
-    }.getOrNull() ?: "[]"
-    return allocateCString(json)
+fun chapterList(bookUrl: CPointer<ByteVar>): CPointer<ByteVar> =
+    syncText("[]") { chaptersJson(bookUrl.toKString()) }
+
+@CName("legado_import_booksource")
+fun importBookSource(json: CPointer<ByteVar>): Int =
+    runCatching { runBlocking { importSources(json.toKString()) } }.getOrDefault(0)
+
+// 仅已提交的只读任务持有 Job。C++ 在工作项完成后释放引用，取消不会提前释放。
+@CName("legado_async_job_create")
+fun createAsyncJob(): COpaquePointer? = runCatching {
+    StableRef.create<Job>(Job()).asCPointer()
+}.getOrNull()
+
+@CName("legado_async_job_cancel")
+fun cancelAsyncJob(handle: COpaquePointer) {
+    runCatching { handle.asStableRef<Job>().get().cancel() }
+}
+
+@CName("legado_async_job_release")
+fun releaseAsyncJob(handle: COpaquePointer) {
+    handle.asStableRef<Job>().dispose()
 }
 
 /**
- * 导入书源 (返回导入数量)。
- *
- * 调用链:
- * 1. 用 [KS_JSON] + [ListSerializer] 反序列化 JSON 为 `List<BookSource>`
- * 2. 逐条要求名称与地址非空, 只入库有效条目
- *
- * 注: 仅支持 JSON 数组格式 `[{"bookSourceUrl":"...","bookSourceName":"...",...}, ...]`。
- * 校验口径对照安卓端网页接口写入书源 (BookSourceController.saveSources): 名称与地址都非空才入库,
- * 返回真实入库数量 —— 书源实体字段均带默认值, 缺这道校验会把任意 JSON 落成一条空地址书源。
- *
- * 同步语义: 同 [bookshelfList], 内部 [runBlocking] 转 suspend, napi 层应在 worker 线程调用。
- *
- * 失败兜底: provider 未注册 / JSON 解析异常 / DAO 插入异常时返回 0。
- *
- * @param json 书源 JSON 数组字符串 (UTF-8 C 字符串)
- * @return 导入数量 (0 表示失败或没有有效条目)
+ * 仅供 NAPI execute 工作线程调用。size 为 UTF-8 字节数（保留正文中的 NUL），
+ * 导入时为记录数。负数表示失败，返回值为稳定错误码，避免传出书源、正文或堆栈。
+ * 所有非空指针均由 complete 回调调用 legado_free_string 释放。
  */
-@CName("legado_import_booksource")
-fun importBookSource(json: CPointer<ByteVar>): Int {
-    val jsonStr = json.toKString()
-    return runCatching {
-        val sources = KS_JSON.decodeFromString(ListSerializer(BookSource.serializer()), jsonStr)
-        val valid = sources.filter {
-            it.bookSourceName.isNotBlank() && it.bookSourceUrl.isNotBlank()
+@CName("legado_execute_async")
+fun executeAsync(
+    method: CPointer<ByteVar>,
+    input: CPointer<ByteVar>,
+    index: Int,
+    size: CPointer<IntVar>,
+    handle: COpaquePointer?,
+): CPointer<ByteVar>? {
+    size.pointed.value = -1
+    return try {
+        val name = method.toKString()
+        if (name == "importBookSourceAsync") {
+            size.pointed.value = runBlocking { importSources(input.toKString()) }
+            return null
         }
-        if (valid.isEmpty()) return 0
-        runBlocking {
-            valid.forEach {
-                AppDbProviders.get().bookSourceDao.insert(it)
+        val job = checkNotNull(handle).asStableRef<Job>().get()
+        job.ensureActive()
+        val arg = input.toKString()
+        val result = runBlocking(job) {
+            currentCoroutineContext().ensureActive()
+            when (name) {
+                "bookshelfListAsync" -> shelfJson()
+                "searchBookAsync" -> shelfJson(arg)
+                "loadChapterAsync" -> cachedChapter(arg, index)
+                "chapterListAsync" -> chaptersJson(arg)
+                "buildMarkdownViewerHtmlAsync" -> OhosMarkdownViewer.buildHtmlSuspending()
+                else -> null
             }
+        } ?: return allocateCString("E_METHOD")
+        job.ensureActive()
+        if (name == "buildMarkdownViewerHtmlAsync" && result.isEmpty()) return allocateCString("E_MARKDOWN")
+        val bytes = result.encodeToByteArray()
+        job.ensureActive()
+        val output = allocateCString(bytes)
+        size.pointed.value = bytes.size
+        output
+    } catch (error: Throwable) {
+        val code = when (error) {
+            is InvalidSourceJson -> "E_SOURCE_JSON"
+            is kotlinx.coroutines.CancellationException -> "E_CANCELLED"
+            else -> "E_KOTLIN"
         }
-        valid.size
-    }.getOrNull() ?: 0
+        runCatching { allocateCString(code) }.getOrNull()
+    }
 }
 
 // ===== FileDir / CacheDir 路径注入 (ArkTS → Kotlin, KP7+) =====
@@ -431,7 +452,7 @@ fun enableDebugTrace() {
  * 宿主层 (ArkTS) 崩溃现场落盘 (系统崩溃事件订阅回调调用)。
  *
  * 调用链: `ArkTS hiAppEvent watcher (APP_CRASH)` → `legado.reportHostException(kind, detail)`
- * → napi (legado_napi.cpp ReportHostException) → dlsym("legado_report_host_exception") → 本函数。
+ * → napi (legado_napi.cpp ReportHostException) → legado_report_host_exception → 本函数。
  *
  * # 为何需要这条通道
  * 崩溃在下次启动由系统补报给 watcher, 而 ArkTS 与 Kotlin 是两个运行时, 现场要落到
@@ -445,8 +466,11 @@ fun enableDebugTrace() {
  * @param detail 系统给的现场文本 (含全量线程栈与故障日志内容)
  */
 @CName("legado_report_host_exception")
-fun reportHostException(kind: CPointer<ByteVar>, detail: CPointer<ByteVar>) {
-    NativeCrashLogWriter.writeException(kind.toKString(), detail.toKString())
+fun reportHostException(kind: CPointer<ByteVar>, detail: CPointer<ByteVar>): Int = try {
+    val name = NativeCrashLogWriter.writeException(kind.toKString(), detail.toKString(), verify = true)
+    if (name != null) 1 else 0
+} catch (_: Throwable) {
+    0
 }
 
 /**
@@ -990,7 +1014,7 @@ fun setFilePickerChannelEpoch(epoch: Long) {
  * - [result]: UTF-8 C 字符串, JSON 格式:
  *   - pickDocuments 成功: `{ ok: true, uris: ["<uri1>", "<uri2>", ...] }`
  *   - pickDocuments 用户取消: `{ ok: true, cancelled: true }`
- *   - pickDocumentContent 成功: `{ ok: true, data: "<base64>" }`
+ *   - copyDocumentTo / saveImageToAlbum 成功: `{ ok: true }`
  *   - 失败: `{ ok: false, error: "<string>" }`
  *
  * @param requestId 请求 ID (与 invokeFilePickerSync 生成的 requestId 对应)
@@ -1013,10 +1037,10 @@ fun filePickerCallback(requestId: Long, result: CPointer<ByteVar>) {
  * @param dispatch C++ tsfn dispatch 入口 (`ohos_pasteboard_dispatch`), 类型 `void(*)(const char*)`
  */
 @CName("legado_register_pasteboard_fn")
-fun registerPasteboardFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>) -> Unit>>) {
-    OhosNativeBridge.registerPasteboardFn { json ->
+fun registerPasteboardFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>, Long) -> Unit>>) {
+    OhosNativeBridge.registerPasteboardFn { json, requestId ->
         memScoped {
-            dispatch(json.cstr.getPointer(this))
+            dispatch(json.cstr.getPointer(this), requestId)
         }
     }
 }
@@ -1046,10 +1070,10 @@ fun pasteboardCallback(requestId: Long, result: CPointer<ByteVar>) {
  * @param dispatch C++ tsfn dispatch 入口 (`ohos_network_dispatch`), 类型 `void(*)(const char*)`
  */
 @CName("legado_register_network_fn")
-fun registerNetworkFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>) -> Unit>>) {
-    OhosNativeBridge.registerNetworkFn { json ->
+fun registerNetworkFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>, Long) -> Unit>>) {
+    OhosNativeBridge.registerNetworkFn { json, requestId ->
         memScoped {
-            dispatch(json.cstr.getPointer(this))
+            dispatch(json.cstr.getPointer(this), requestId)
         }
     }
 }
@@ -1105,10 +1129,10 @@ fun setDialogChannelEpoch(epoch: Long) {
  * @param dispatch C++ tsfn dispatch 入口 (`ohos_battery_dispatch`), 类型 `void(*)(const char*)`
  */
 @CName("legado_register_battery_fn")
-fun registerBatteryFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>) -> Unit>>) {
-    OhosNativeBridge.registerBatteryFn { json ->
+fun registerBatteryFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>, Long) -> Unit>>) {
+    OhosNativeBridge.registerBatteryFn { json, requestId ->
         memScoped {
-            dispatch(json.cstr.getPointer(this))
+            dispatch(json.cstr.getPointer(this), requestId)
         }
     }
 }
@@ -1215,9 +1239,9 @@ fun handleLaunchRequest(uri: CPointer<ByteVar>): Int {
 }
 
 @CName("legado_register_main_ui_fn")
-fun registerMainUiFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>) -> Unit>>) {
-    io.legado.app.OhosMainUi.send = { json ->
-        memScoped { dispatch(json.cstr.getPointer(this)) }
+fun registerMainUiFn(dispatch: CPointer<CFunction<(CPointer<ByteVar>, Int) -> Int>>) {
+    io.legado.app.OhosMainUi.send = { json, slot ->
+        memScoped { dispatch(json.cstr.getPointer(this), slot) != 0 }
     }
 }
 

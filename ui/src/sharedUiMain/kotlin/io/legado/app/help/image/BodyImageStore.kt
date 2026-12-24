@@ -56,9 +56,9 @@ internal object InMemoryBodyImageStore : BodyImageStore {
         cache.snapshot().keys.forEach { if (it.startsWith(bookKey)) cache.remove(it) }
     }
 
-    override fun clear() {
-        cache.snapshot().keys.forEach { cache.remove(it) }
-    }
+    internal fun trimToSize(bytes: Int) = cache.trimToSize(bytes)
+
+    override fun clear() = trimToSize(0)
 }
 
 /**

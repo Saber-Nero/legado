@@ -7,9 +7,13 @@ import io.legado.app.help.image.DecodedBitmapCache
 import io.legado.app.help.image.DecodedImageResult
 import io.legado.app.help.image.MangaImageBytesLoader
 import io.legado.app.help.image.decodeImageAuto
+import io.legado.app.help.image.OhosImageMemory
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+
+internal actual val mangaDecodeDispatcher: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(2)
 
 /**
  * 鸿蒙无 coil3 变体 (`nonOhosUiMain` 就是为此存在), 故保留手写链路:
@@ -43,11 +47,17 @@ internal actual suspend fun loadMangaPage(
         }.getOrNull()
     }
     if (bytes == null || bytes.isEmpty()) return null
-    val decoded = withContext(Dispatchers.Default) { decodeImageAuto(bytes) } ?: return null
+    val decoded = withContext(mangaDecodeDispatcher) {
+        // 排队期间预载可能已完成。
+        if (!skipMemoryCache) {
+            DecodedBitmapCache.get(key)?.let { return@withContext DecodedImageResult.Static(it) }
+        }
+        decodeImageAuto(bytes)
+    } ?: return null
     if (decoded is DecodedImageResult.Static) DecodedBitmapCache.put(key, decoded.bitmap)
     return decoded
 }
 
 internal actual suspend fun preloadMangaPage(url: String, book: Book, source: BookSource?) {
-    loadMangaPage(url, book, source, skipMemoryCache = false)
+    if (!OhosImageMemory.preloadPaused()) loadMangaPage(url, book, source, skipMemoryCache = false)
 }

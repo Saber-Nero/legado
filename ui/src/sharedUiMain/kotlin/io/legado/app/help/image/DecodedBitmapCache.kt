@@ -90,6 +90,11 @@ object DecodedBitmapCache {
         tableForUse().put(key, bitmap)
     }
 
+    /** 系统内存告警：按 LRU 连同封面一起裁剪，不创建空表。 */
+    internal fun trimToSize(bytes: Int) {
+        synchronized(lock) { table?.trimToSize(bytes) }
+    }
+
     /** 只取已建立的解码主表 (冷查询不初始化预算/配置); 未建立返回 null。 */
     internal fun existingDecodeTable(): CoverReuseStore? = synchronized(lock) { table }
 

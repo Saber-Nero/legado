@@ -6,8 +6,13 @@ import io.legado.app.utils.KS_JSON
 import kotlinx.coroutines.Job
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
-import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
+import io.legado.app.help.FileUtilsCommon
+import io.legado.app.help.coroutine.IoDispatcher
+import io.legado.app.utils.randomUUIDString
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 // ohos 平台文件选择工具 (对照 iosMain IosFilePicker.ios.kt)
 //
@@ -68,7 +73,6 @@ private fun FilePickerResponse.throwFailure(action: String): Nothing =
  * @return 选中文件 URI 列表, 用户取消或桥接未就绪返回 null
  * @throws OhosFilePickerException 真实失败 (权限/参数/通道失效等), 携带错误码与原因
  */
-@OptIn(ExperimentalEncodingApi::class)
 fun pickDocuments(
     fileSuffixes: List<String>,
     allowsMultiple: Boolean,
@@ -90,31 +94,29 @@ fun pickDocuments(
     return resp.uris.orEmpty()
 }
 
-/**
- * 读取文档内容 (对照 iOS pickDocumentContent / desktop File.readBytes)。
- *
- * @param uri 从 [pickDocuments] 返回的文件 URI
- * @param parent 消费方协程的 Job: 它被撤销时等待立即结束 (读取结果不再交给任何人)
- * @return 文件字节内容, 桥接未就绪返回 null
- * @throws OhosFilePickerException 真实失败 (文件不可读/已删除/通道失效等), 携带错误码与原因
- */
-@OptIn(ExperimentalEncodingApi::class)
+/** 仅用于确需 ByteArray 的工作线程调用方。大文件直接用 [copyDocumentTo]。 */
 fun pickDocumentContent(uri: String, parent: Job? = null): ByteArray? {
-    // 桥接未就绪: 降级返回 null
-    if (!OhosNativeBridge.isFilePickerBridgeReady()) return null
-
-    val payload = KS_JSON.encodeToString(PickDocumentContentPayload(uri = uri))
-    val resultJson = OhosNativeBridge.invokeFilePickerSync("pickDocumentContent", payload, parent)
-        ?: return null
-    val resp = runCatching { KS_JSON.decodeFromString(FilePickerResponse.serializer(), resultJson) }
-        .getOrElse { throw OhosFilePickerException("读取文件响应解析失败: $resultJson") }
-    if (!resp.ok) resp.throwFailure("读取文件")
-    val data = resp.data
-        ?: throw OhosFilePickerException("读取文件失败: 桥未回传文件内容")
-    // 空文件: ArkTS 侧返回空字符串, 解码为 ByteArray(0)
-    if (data.isEmpty()) return ByteArray(0)
-    return runCatching { Base64.decode(data) }.getOrElse {
-        throw OhosFilePickerException("读取文件失败: 文件内容解码失败")
+    parent?.ensureActive()
+    val dir = FileUtilsCommon.resolveCachePath("filePicker/read-" + randomUUIDString())
+    val path = "$dir/content"
+    var arkOwnsCleanup = false
+    try {
+        if (!copyDocumentTo(uri, path, parent)) return null
+        parent?.ensureActive()
+        val size = FileUtilsCommon.length(path)
+        if (size !in 0L..Int.MAX_VALUE.toLong()) throw OhosFilePickerException("文件过大，请使用文件路径导入")
+        val bytes = FileUtilsCommon.readBytes(path)
+        parent?.ensureActive()
+        if (bytes == null || bytes.size.toLong() != size) throw OhosFilePickerException("读取文件副本不完整")
+        return bytes
+    } catch (e: OhosFilePickerException) {
+        if (e.channelClosed) {
+            arkOwnsCleanup = true
+            releasePickedDir(dir, path)
+        }
+        throw e
+    } finally {
+        if (!arkOwnsCleanup) FileUtilsCommon.delete(dir, deleteRootDir = true)
     }
 }
 
@@ -149,34 +151,34 @@ fun releasePickedDir(destDir: String, destPath: String) {
     OhosNativeBridge.releasePickedDir(destDir, destPath)
 }
 
-/**
- * 保存图片到系统相册 (对照 iOS UIImageWriteToSavedPhotosAlbum / Android SAF 落盘)。
- *
- * ArkTS 侧 FilePickerBridgeHandler 申请 ohos.permission.WRITE_IMAGEVIDEO 后调
- * photoAccessHelper.createAsset 建图库资源, 再用 @ohos.file.fs 写入 [bytes]
- * (photoAccessHelper 仅 ArkTS 可用, 故经桥)。
- *
- * @param extension 图片扩展名 (不含点, 如 "jpg", 由调用方按字节魔数判定)
- * @param bytes 图片字节
- * @param parent 消费方协程的 Job: 它被撤销时等待立即结束 (保存结果不再交给任何人)
- * @return 写入成功返回 true; 相册未授权/图库拒绝/桥回传失败返回 false (原因已记日志, 调用方报失败)
- * @throws IllegalStateException 桥未就绪 / 桥调用失败 / 消费方已撤销 (本端不变量被破坏)
- */
-@OptIn(ExperimentalEncodingApi::class)
-fun saveImageToAlbum(extension: String, bytes: ByteArray, parent: Job? = null): Boolean {
-    check(OhosNativeBridge.isFilePickerBridgeReady()) {
-        "鸿蒙文件保存桥未就绪: napi filePicker tsfn 未注册 (EntryAbility.registerFilePickerCallback 未执行)"
+/** 在 IO 线程暂存图片。桥只传路径和长度，等待图库操作结束后回收临时文件。 */
+suspend fun saveImageToAlbum(extension: String, bytes: ByteArray): Boolean = withContext(IoDispatcher) {
+    check(OhosNativeBridge.isFilePickerBridgeReady()) { "鸿蒙文件保存桥未就绪" }
+    if (bytes.isEmpty()) return@withContext false
+    val path = FileUtilsCommon.resolveCachePath("album-" + randomUUIDString())
+    try {
+        check(FileUtilsCommon.writeBytes(path, bytes) && FileUtilsCommon.length(path) == bytes.size.toLong()) {
+            "相册临时文件写入不完整"
+        }
+        currentCoroutineContext().ensureActive()
+        val payload = KS_JSON.encodeToString(SaveImageToAlbumPayload(extension, path, bytes.size))
+        val result = OhosNativeBridge.invokeFilePickerSync(
+            "saveImageToAlbum", payload, currentCoroutineContext()[Job], awaitOnCancel = true,
+        )
+        currentCoroutineContext().ensureActive()
+        parseAlbumResponse(result ?: error("鸿蒙相册保存桥调用失败"))
+    } finally {
+        FileUtilsCommon.delete(path, deleteRootDir = true)
     }
-    val payload = KS_JSON.encodeToString(
-        SaveImageToAlbumPayload(extension = extension, data = Base64.encode(bytes))
-    )
-    val resultJson = OhosNativeBridge.invokeFilePickerSync("saveImageToAlbum", payload, parent)
-        ?: error("鸿蒙相册保存桥调用失败: 桥未就绪、消费方已撤销或 tsfn 调用异常")
+}
+
+private fun parseAlbumResponse(resultJson: String): Boolean {
     val resp = runCatching { KS_JSON.decodeFromString(FilePickerResponse.serializer(), resultJson) }
         .getOrElse {
             AppLog.put("鸿蒙相册保存响应解析失败: $resultJson")
             return false
         }
+    if (resp.cancelled == true) throw CancellationException("相册保存已取消")
     if (!resp.ok) {
         AppLog.put("鸿蒙相册保存失败: ${resp.failureMessage("保存图片到相册")}")
     }
@@ -256,12 +258,6 @@ private data class PickDocumentsPayload(
     val allowsMultiple: Boolean,
 )
 
-/** pickDocumentContent 请求 payload (Kotlin → ArkTS)。 */
-@Serializable
-private data class PickDocumentContentPayload(
-    val uri: String,
-)
-
 /** copyDocumentTo 请求 payload: 源 URI + 调用方独占目录内的目标路径。 */
 @Serializable
 private data class CopyDocumentPayload(
@@ -271,11 +267,12 @@ private data class CopyDocumentPayload(
     val destDir: String,
 )
 
-/** saveImageToAlbum 请求 payload (Kotlin → ArkTS, data 为 base64 编码图片字节)。 */
+/** saveImageToAlbum 请求 payload (Kotlin → ArkTS, srcPath 为缓存文件路径)。 */
 @Serializable
 private data class SaveImageToAlbumPayload(
     val extension: String,
-    val data: String,
+    val srcPath: String,
+    val size: Int,
 )
 
 /** pickDirectory 请求 payload (Kotlin → ArkTS, 无参数)。 */
@@ -323,7 +320,7 @@ data class ActivatePermissionsResult(
  *
  * - pickDocuments 成功: [ok]=true, [uris]=选中 URI 列表
  * - pickDocuments 用户取消: [ok]=true, [cancelled]=true
- * - pickDocumentContent 成功: [ok]=true, [data]=base64 编码字节
+ * - copyDocumentTo 成功: [ok]=true
  * - pickDirectory 成功 (2in1/Tablet): [ok]=true, [uris]=[单个目录 URI], [paths]=[转换路径]
  * - pickDirectory 成功 (Phone): [ok]=true, [uris]=[父目录 URI] (无 paths)
  * - pickDirectory 持久化/转换失败: [ok]=false, [code]/[error]/[policyErrors]=失败明细
@@ -339,7 +336,6 @@ private data class FilePickerResponse(
     val ok: Boolean,
     val uris: List<String>? = null,
     val cancelled: Boolean? = null,
-    val data: String? = null,
     val error: String? = null,
     /** 通道在请求运行期间失效 (窗口销毁): 消费可结算, 但运行中的文件 IO 仍由 ArkTS 侧收尾。 */
     val channelClosed: Boolean? = null,

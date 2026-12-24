@@ -1,5 +1,5 @@
 import webview from '@ohos.web.webview';
-import legado from 'liblegado_napi.so';
+import legado, { LegadoBridgeError } from 'liblegado_napi.so';
 
 /**
  * Markdown 查看器桥 (KMP MarkdownContent → 鸿蒙 Web 组件渲染, composeResources 单一数据源)。
@@ -12,7 +12,7 @@ import legado from 'liblegado_napi.so';
  *
  * # 页面来源 (零拷贝零重复)
  * 完整 viewer HTML 由 K/N 运行时从 composeResources 直读模板 + marked/highlight/
- * github-markdown 亮暗 css 内联拼装 (legado.buildMarkdownViewerHtml, 进程内缓存),
+ * github-markdown 亮暗 css 内联拼装 (legado.buildMarkdownViewerHtmlAsync, 进程内缓存),
  * 本处理器经 WebviewController.loadData 交给 Web 组件 —— 仓库与 HAP 均无资源副本。
  *
  * # 生命周期状态机
@@ -54,6 +54,8 @@ let eventCallback: ((json: string) => void) | null = null;
 
 /** 首次显示 Markdown 时从 Compose 资源构建，进程内缓存。 */
 let viewerHtml: string = '';
+let viewerTask: Promise<string> | undefined;
+let pageGeneration: number = 0;
 
 /** viewer 页面是否已 loadData 到 Web 组件 (false = 当前还是 about:blank)。 */
 let htmlLoaded = false;
@@ -111,8 +113,44 @@ export function handleMarkdownRequest(json: string): void {
 
 /** 页面开始加载 (Web 组件每次加载/重建都会触发): 复位注入去重键。 */
 export function handlePageBegin(): void {
+  pageGeneration++;
   pageReady = false;
   lastInjected = '';
+}
+
+/** 关闭后使等待中的回调失效。下次创建的 Web 从 about:blank 重新加载。 */
+export function handleMarkdownDisappear(): void {
+  handlePageBegin();
+  const task = viewerTask;
+  viewerTask = undefined;
+  if (task) legado.cancelAsync(task);
+  htmlLoaded = false;
+  proxyRegistered = false;
+}
+
+async function loadViewer(generation: number): Promise<void> {
+  try {
+    if (!viewerHtml) {
+      // 重建 Web 时复用正在进行的资源读取，只有当前页面能调用 loadData。
+      if (!viewerTask) viewerTask = legado.buildMarkdownViewerHtmlAsync();
+      const task = viewerTask;
+      try {
+        const html = await task;
+        if (generation !== pageGeneration) return;
+        viewerHtml = html;
+      } finally {
+        if (viewerTask === task) viewerTask = undefined;
+      }
+    }
+    if (generation !== pageGeneration || htmlLoaded || !webController) return;
+    webController.loadData(viewerHtml, 'text/html', 'utf-8', 'about:blank');
+    htmlLoaded = true;
+  } catch (e) {
+    if (generation === pageGeneration) {
+      const error = e as LegadoBridgeError;
+      console.error('[MarkdownBridge] load viewer failed: ' + error.code + ' ' + error.message);
+    }
+  }
 }
 
 /**
@@ -121,15 +159,7 @@ export function handlePageBegin(): void {
 export function handlePageEnd(): void {
   // 1. 首次: 从 about:blank 切到 viewer 页面 (loadData 触发新一轮 onPageBegin/onPageEnd)
   if (!htmlLoaded) {
-    // initMarkdownBridge 早于 Compose 上下文初始化，此时才可通过 OhosAssetReader 读资源。
-    try {
-      if (!viewerHtml) viewerHtml = legado.buildMarkdownViewerHtml();
-      if (!viewerHtml || !webController) return;
-      webController.loadData(viewerHtml, 'text/html', 'utf-8', 'about:blank');
-      htmlLoaded = true;
-    } catch (e) {
-      console.error('[MarkdownBridge] load viewer failed: ' + JSON.stringify(e));
-    }
+    loadViewer(pageGeneration);
     return;
   }
   pageReady = true;

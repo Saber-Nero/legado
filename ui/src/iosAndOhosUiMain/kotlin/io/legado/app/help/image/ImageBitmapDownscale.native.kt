@@ -10,7 +10,7 @@ import androidx.compose.ui.unit.IntSize
 /**
  * 解码后的位图按长边缩放 (双线性, Compose Canvas 绘制到新位图), iOS/鸿蒙共用。
  *
- * 两端都无解码前采样 API, 只省常驻内存与绘制带宽, 解码峰值内存不变;
+ * 用于 iOS 和鸿蒙原生采样回退。此处只省常驻内存与绘制带宽，解码峰值内存不变。
  * 缩放失败 (如 CPF 鸿蒙 raster Canvas 桥未接) 退回原位图, 不影响加载。
  */
 internal fun ImageBitmap.downscaled(maxDim: Int): ImageBitmap {

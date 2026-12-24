@@ -1396,10 +1396,13 @@ object OhosNativeBridge {
     }
 
     /** 发送 window 命令到 ArkTS (fire-and-forget)。未注册 tsfn 时丢弃。 */
-    fun sendWindowCommand(commandJson: String) {
+    fun sendWindowCommand(commandJson: String) = dispatchWindowCommand(commandJson, 0L)
+
+    // 与 legado_tsfn.h 约定，-1 标识可合并的亮度，正数保留给对话框。
+    private fun dispatchWindowCommand(commandJson: String, marker: Long) {
         val (dispatch, epoch) = synchronized(lock) { windowDispatchGen to dialogChannelEpoch }
         if (dispatch == null) return
-        ignoreError { dispatch(commandJson, epoch, 0L) }
+        ignoreError { dispatch(commandJson, epoch, marker) }
     }
 
     /** 切换保持屏幕常亮 (对照 @ohos.window setWindowKeepScreenOn)。 */
@@ -1455,13 +1458,14 @@ object OhosNativeBridge {
 
     /** 设置窗口亮度 (对照 @ohos.window setWindowBrightness, brightness 范围 0.0f..1.0f, -1.0f 为跟随系统)。 */
     fun setWindowBrightness(brightness: Float) {
-        sendWindowCommand(
+        dispatchWindowCommand(
             KS_JSON.encodeToString(
                 WindowCommand(
                     action = "setBrightness",
                     brightness = brightness,
                 )
-            )
+            ),
+            marker = -1L,
         )
     }
 
@@ -1655,7 +1659,7 @@ object OhosNativeBridge {
     fun isDialogBridgeReady(): Boolean = isWindowBridgeReady()
 
     // ===== FilePicker 同步桥 (tsfn + callback, KP8+, 同 Image/Crypto 模式) =====
-    // 文件选择 (pickDocuments/pickDocumentContent) 是同步接口, 但 ArkTS @ohos.file.picker.DocumentViewPicker
+    // 文件选择 (pickDocuments/copyDocumentTo) 是同步接口, 但 ArkTS @ohos.file.picker.DocumentViewPicker
     // 与 @ohos.file.fs 只能通过 napi 桥接异步调用。采用与 Image 完全一致的
     // "tsfn 发请求 + @CName 回调返回结果" 的同步等待模式:
     //
@@ -1757,7 +1761,7 @@ object OhosNativeBridge {
 
     /**
      * filePicker 操作结果回调 (由 ArkTS 侧调 @CName legado_file_picker_callback 触发)。
-     * ArkTS 完成 pickDocuments/pickDocumentContent 后, 把结果 JSON 通过 napi 回调推送给 Kotlin,
+     * ArkTS 完成 pickDocuments/copyDocumentTo 后, 把结果 JSON 通过 napi 回调推送给 Kotlin,
      * 唤醒 [invokeFilePickerSync] 中阻塞的 CompletableDeferred。
      *
      * [requestId] 为 0 表示文件选择通道已失效 (请求未能投递到 ArkTS): 该通道上全部等待以
@@ -1823,7 +1827,7 @@ object OhosNativeBridge {
     /**
      * 同步调用 filePicker 操作 (阻塞等待 ArkTS 返回结果)。
      *
-     * @param action 操作类型: "pickDocuments" / "pickDocumentContent"
+     * @param action 操作类型: "pickDocuments" / "copyDocumentTo"
      * @param payloadJson 操作参数 JSON (由调用方序列化, 含 fileSuffixes/allowsMultiple 或 uri)
      * @param parent 消费方协程的 Job: 等待作为它的子协程进行, 它被撤销时等待立即结束 (返回 null),
      *   迟到的选择结果不再交给任何人。传 null 表示等待不随消费方撤销。
@@ -1922,7 +1926,7 @@ object OhosNativeBridge {
     // KMP OhosPlatformOps.readFromClipboard()
     //   → invokePasteboardSync("read", "{}")
     //   → 生成 requestId, 存入 pasteboardPendingRequests (CompletableDeferred)
-    //   → pasteboardTsfn(requestJson)  (fire-and-forget, dispatch 到 ArkTS 主线程)
+    //   → pasteboardTsfn(requestJson, requestId)  (fire-and-forget, dispatch 到 ArkTS 主线程)
     //   → runBlocking { deferred.await() }  (阻塞等待结果)
     //   → [ArkTS 主线程] PasteboardBridgeHandler.handlePasteboardRequest
     //   → pasteboard.getSystemPasteboard().getData() → getPrimaryText()
@@ -1931,7 +1935,7 @@ object OhosNativeBridge {
 
     /** pasteboard threadsafe_function 引用 (Kotlin → ArkTS 发送剪贴板请求)。 */
     @Volatile
-    private var pasteboardTsfn: OhosTsfnCallback? = null
+    private var pasteboardTsfn: ((String, Long) -> Unit)? = null
 
     /** 待响应的 pasteboard 同步请求 Map<requestId, CompletableDeferred<resultJson>>。 */
     private val pasteboardPendingRequests = mutableMapOf<Long, CompletableDeferred<String>>()
@@ -1940,7 +1944,7 @@ object OhosNativeBridge {
     private var pasteboardRequestCounter = 0L
 
     /** 注入 pasteboard tsfn (由 legado_napi.cpp RegisterPasteboardCallback 调用)。 */
-    fun registerPasteboardFn(tsfn: OhosTsfnCallback) {
+    fun registerPasteboardFn(tsfn: (String, Long) -> Unit) {
         synchronized(lock) {
             pasteboardTsfn = tsfn
         }
@@ -1978,7 +1982,7 @@ object OhosNativeBridge {
             synchronized(lock) { pasteboardPendingRequests.remove(requestId) }
             return null
         }
-        runCatching { tsfn(requestJson) }.onFailure {
+        runCatching { tsfn(requestJson, requestId) }.onFailure {
             synchronized(lock) { pasteboardPendingRequests.remove(requestId) }
             return null
         }
@@ -2003,7 +2007,7 @@ object OhosNativeBridge {
     // KMP NetworkAvailability.ohos.kt
     //   → invokeNetworkSync("query", "{}")
     //   → 生成 requestId, 存入 networkPendingRequests (CompletableDeferred)
-    //   → networkTsfn(requestJson)  (fire-and-forget, dispatch 到 ArkTS 主线程)
+    //   → networkTsfn(requestJson, requestId)  (fire-and-forget, dispatch 到 ArkTS 主线程)
     //   → runBlocking { deferred.await() }  (阻塞等待结果)
     //   → [ArkTS 主线程] NetworkBridgeHandler.handleNetworkRequest
     //   → connection.getDefaultNetSync() + getConnectionPropertiesSync() → bearerType
@@ -2012,7 +2016,7 @@ object OhosNativeBridge {
 
     /** network threadsafe_function 引用 (Kotlin → ArkTS 发送网络状态查询)。 */
     @Volatile
-    private var networkTsfn: OhosTsfnCallback? = null
+    private var networkTsfn: ((String, Long) -> Unit)? = null
 
     /** 待响应的 network 同步请求 Map<requestId, CompletableDeferred<resultJson>>。 */
     private val networkPendingRequests = mutableMapOf<Long, CompletableDeferred<String>>()
@@ -2021,7 +2025,7 @@ object OhosNativeBridge {
     private var networkRequestCounter = 0L
 
     /** 注入 network tsfn (由 legado_napi.cpp RegisterNetworkCallback 调用)。 */
-    fun registerNetworkFn(tsfn: OhosTsfnCallback) {
+    fun registerNetworkFn(tsfn: (String, Long) -> Unit) {
         synchronized(lock) {
             networkTsfn = tsfn
         }
@@ -2060,7 +2064,7 @@ object OhosNativeBridge {
             synchronized(lock) { networkPendingRequests.remove(requestId) }
             return null
         }
-        runCatching { tsfn(requestJson) }.onFailure {
+        runCatching { tsfn(requestJson, requestId) }.onFailure {
             // tsfn 调用失败 (module 卸载 / 线程异常), 移除 pending 请求返回 null
             synchronized(lock) { networkPendingRequests.remove(requestId) }
             return null
@@ -2086,7 +2090,7 @@ object OhosNativeBridge {
 
     /** battery threadsafe_function 引用 (Kotlin → ArkTS 发送电量查询)。 */
     @Volatile
-    private var batteryTsfn: OhosTsfnCallback? = null
+    private var batteryTsfn: ((String, Long) -> Unit)? = null
 
     /** 待响应的 battery 同步请求 Map<requestId, CompletableDeferred<resultJson>>。 */
     private val batteryPendingRequests = mutableMapOf<Long, CompletableDeferred<String>>()
@@ -2095,7 +2099,7 @@ object OhosNativeBridge {
     private var batteryRequestCounter = 0L
 
     /** 注入 battery tsfn (由 legado_napi.cpp registerBatteryCallback 调用)。 */
-    fun registerBatteryFn(tsfn: OhosTsfnCallback) {
+    fun registerBatteryFn(tsfn: (String, Long) -> Unit) {
         synchronized(lock) {
             batteryTsfn = tsfn
         }
@@ -2124,7 +2128,7 @@ object OhosNativeBridge {
             synchronized(lock) { batteryPendingRequests.remove(requestId) }
             return null
         }
-        runCatching { tsfn(requestJson) }.onFailure {
+        runCatching { tsfn(requestJson, requestId) }.onFailure {
             synchronized(lock) { batteryPendingRequests.remove(requestId) }
             return null
         }
@@ -2487,7 +2491,7 @@ object OhosNativeBridge {
         val gen: Long? = null,
     )
 
-    /** filePicker 桥请求 payload (Kotlin → ArkTS, 同 ImageBridgeRequest 结构, action=pickDocuments/pickDocumentContent)。 */
+    /** filePicker 桥请求 payload (Kotlin → ArkTS, 同 ImageBridgeRequest 结构, action=pickDocuments/copyDocumentTo)。 */
     @Serializable
     private data class FilePickerBridgeRequest(
         val requestId: Long,

@@ -37,7 +37,7 @@ class CommonLruCache<K, V>(
         }
         map[key] = value
         size += sizeOf(key, value)
-        trimToSize()
+        trimLocked(limit)
         oldValue
     }
 
@@ -69,13 +69,19 @@ class CommonLruCache<K, V>(
     fun resize(maxSize: Int) {
         synchronized(lock) {
             limit = maxSize
-            trimToSize()
+            trimLocked(limit)
         }
     }
 
-    private fun trimToSize() {
+    /** 一次性腾出空间，保留正常容量；不复制整个缓存快照。 */
+    fun trimToSize(target: Int) {
+        require(target >= 0)
+        synchronized(lock) { trimLocked(target) }
+    }
+
+    private fun trimLocked(target: Int) {
         val iter = map.iterator()
-        while (size > limit && iter.hasNext()) {
+        while (size > target && iter.hasNext()) {
             val (k, v) = iter.next()
             iter.remove()
             size -= sizeOf(k, v)

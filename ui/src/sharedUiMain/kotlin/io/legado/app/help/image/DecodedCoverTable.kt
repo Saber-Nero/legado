@@ -95,6 +95,8 @@ internal class DecodedCoverTable(
         }
     }
 
+    fun trimToSize(bytes: Int) = synchronized(lock) { cache.trimToSize(bytes) }
+
     /** 按当前设置立即裁剪。 */
     fun resize(maxSize: Int) {
         synchronized(lock) { cache.resize(maxSize) }

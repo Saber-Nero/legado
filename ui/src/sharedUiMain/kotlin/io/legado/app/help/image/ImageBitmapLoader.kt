@@ -26,7 +26,7 @@ import io.legado.app.data.entities.BookSource
  *
  * [loadBitmap] 传 [widthPx]/[heightPx] (>0) 时按目标尺寸采样解码 (对齐 [BookImageLoader]
  * loadImageOrNull 的尺寸契约; 平台实现: jvm=ImageIO 解码前采样 / android=inSampleSize /
- * ios=Skia 解码后缩放 / ohos=保持全尺寸); 不传保持各端原语义 (jvm/iOS/ohos 全尺寸,
+ * ios=Skia 解码后缩放 / ohos=ImageKit 目标尺寸解码或 CPF 后缩放); 不传保持各端原语义 (jvm/iOS/ohos 全尺寸,
  * android 长边 ≤2048 防 OOM)。采样只发生在 decode 阶段, 字节缓存不变 (原图字节可再解)。
  *
  * # SVG 兜底 (2026 对齐原版 SvgUtils)
@@ -114,7 +114,7 @@ expect class ImageBitmapLoader() {
  * - jvm (desktop): ImageIO `ImageReader.setSourceSubsampling` 解码前采样 (峰值内存/解码耗时双降)
  * - android: BitmapFactory `inJustDecodeBounds` + `inSampleSize` 解码前采样
  * - ios: Skia 全量解码后 Canvas 缩放 (省常驻内存与绘制带宽, 解码峰值内存不变)
- * - ohos: 保持全尺寸解码 (CPF 融合渲染管线暂无解码前采样参数, 解码后缩放路径未验证)
+ * - ohos: 大图优先通过 ImageKit 请求目标尺寸；其它场景用 CPF 解码后缩放
  *
  * 仅处理栅格格式; SVG 由调用方在本函数返回 null 后走 [decodeSvgFallback]
  * (本函数保持纯栅格语义, SVG 兜底不混入, 各调用点显式串联)。
